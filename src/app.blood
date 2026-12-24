@@ -10,6 +10,10 @@ priv const COUNTER_ART: u32 = 2
 priv const PUBLIC_COUNTER: u32 = 3
 priv const PUBLIC_HEATS: u32 = 4
 
+priv const SCORES: u32 = 2
+
+priv const VERSION_CHECK: u32 = 0
+
 pub layer Showcase(s: Settings): red.Site needs { red.Cable, sql.Db, std.sys.Clock, std.sys.Fs } {
     fn draw(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         red.route(mut b, .Get, "/public/counter", EVENT, PUBLIC_COUNTER)?
@@ -17,9 +21,16 @@ pub layer Showcase(s: Settings): red.Site needs { red.Cable, sql.Db, std.sys.Clo
         red.route(mut b, .Post, "/event/start_heat", EVENT, START_HEAT)?
         red.route(mut b, .Get, "/event/counter_art", EVENT, COUNTER_ART)?
         red.route(mut b, .Get, "/public/heats", EVENT, PUBLIC_HEATS)?
+        red.route(mut b, .Get, "/scores/{judge}/version/{heat}", SCORES, VERSION_CHECK)?
     }
 
     fn act(c: red.Context) -> http.Response fails { sql.Error, std.NotFound } {
+        if c.resource == SCORES {
+            return match c.action {
+                .Custom(n) if n == VERSION_CHECK => version_check(c)?,
+                _ => fail std.NotFound {},
+            }
+        }
         match c.action {
             .Custom(n) if n == COUNTER || n == PUBLIC_COUNTER => counter(c, s)?,
             .Custom(n) if n == START_HEAT => start_heat(c, s)?,

@@ -1,0 +1,28 @@
+#!/usr/bin/env ruby
+# Renders JSON endpoints in showcase's Rails app, in-process.
+#
+#   rails-json SHOWCASE_DIR DATABASE OUT.json PATH...
+#
+# OUT.json maps each path to its status and body. The database is only read.
+# (No `require` before Rails boots: it would load gems ahead of showcase's Gemfile.)
+
+showcase, database, out, *paths = ARGV
+ENV['RAILS_DB_VOLUME'] = File.dirname(File.expand_path(database))
+ENV['RAILS_APP_DB'] = File.basename(database, '.sqlite3')
+ENV['RAILS_STORAGE'] ||= File.join(showcase, 'storage')
+Dir.chdir(showcase)
+require File.expand_path('config/environment', showcase)
+ActiveRecord::Base.logger = nil
+
+responses = paths.to_h do |path|
+  path_info, query = path.split('?', 2)
+  code, _headers, body = Rails.application.routes.call(
+    'PATH_INFO' => path_info, 'REQUEST_METHOD' => 'GET', 'QUERY_STRING' => query || '',
+    'HTTP_ACCEPT' => 'application/json'
+  )
+  text = +''
+  body.each { |part| text << part }
+  body.close if body.respond_to?(:close)
+  [path, { 'status' => code, 'body' => text.force_encoding('utf-8') }]
+end
+File.write(out, JSON.generate(responses))

@@ -1,0 +1,56 @@
+/// The judges' scoring app's JSON (`scores_controller.rb`): whether its copy of the heats is
+/// current, the heats themselves, and the scores it uploads.
+namespace showcase
+
+@derive(sql.Row, Eq, Show)
+priv struct UpdatedAt { stamp: Option<str> }
+
+@derive(sql.Row, Eq, Show)
+priv struct HeatsVersion { stamp: Option<str>, n: i64 }
+
+@derive(std.Json, Eq, Show)
+priv struct VersionCheck {
+    heat_number: f64,
+    max_updated_at: Option<str>,
+    heat_count: Option<i64>,
+}
+
+/// `GET /scores/:judge/version/:heat`, `scores#version_check`: the newest change to the scheduled
+/// heats, the judge or the event (`Person#scoring_version_metadata`), and how many heats there are.
+/// The app refetches its heats when either changes. An unknown judge has neither.
+pub fn version_check(c: red.Context) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let heat = std.num.parse_f64(c.segment(0)) ?? 0.0
+    let judge = std.num.parse_i64(c.segment(1)) ?? 0
+    let judged = sql.query_as<UpdatedAt>("SELECT updated_at AS stamp FROM people WHERE id = ?", [sql.int(judge)])?
+    if judged.len() == 0 {
+        return http.Response.json(200, VersionCheck { heat_number: heat, max_updated_at: .None, heat_count: .None })
+    }
+    let heats = sql.query_as<HeatsVersion>("SELECT max(updated_at) AS stamp, count(*) AS n FROM heats WHERE number >= 1", [])?
+    let event = sql.query_as<UpdatedAt>("SELECT updated_at AS stamp FROM events LIMIT 1", [])?
+    let stamps: Vec<str> = []
+    if heats[0].stamp is .Some(t) { stamps.push(t.clone()) }
+    if judged[0].stamp is .Some(t) { stamps.push(t.clone()) }
+    if event.len() > 0 && event[0].stamp is .Some(t) { stamps.push(t.clone()) }
+    let newest: Option<str> = .None
+    for t in stamps { if newest is .None || t > (newest ?? "") { newest = .Some(t.clone()) } }
+    let count = heats[0].n
+    http.Response.json(200, VersionCheck {
+        heat_number: heat,
+        max_updated_at: match newest { .Some(t) => .Some(iso_millis(t)), .None => .None },
+        heat_count: .Some(count),
+    })
+}
+
+/// A stored time (`2026-12-24 14:13:07.618273`, or without the fraction) as `Time#iso8601(3)`
+/// writes it in UTC: `2026-12-24T14:13:07.618Z`.
+pub fn iso_millis(stored: str) -> str {
+    let parts = stored.trim().replace(" ", "T").split(".")
+    let fraction = if parts.len() > 1 { "${parts[1]}000" } else { "000" }
+    "${parts[0]}.${fraction[0..3]}Z"
+}
+
+test "stored times as Rails writes them in JSON" {
+    assert iso_millis("2026-12-24 14:13:07.618273") == "2026-12-24T14:13:07.618Z"
+    assert iso_millis("2026-12-24 14:13:07.5") == "2026-12-24T14:13:07.500Z"
+    assert iso_millis("2026-12-24 14:13:07") == "2026-12-24T14:13:07.000Z"
+}
