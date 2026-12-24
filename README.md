@@ -85,16 +85,18 @@ Rails in development serves those copies instead of your sources.
 
 ## Compare it with Rails
 
-`bin/compare` renders the counter page in showcase's Rails app, in-process, and in this app, for about
-twenty current heats in each database it's given, and compares the two. It copies each database first.
+`bin/compare` renders pages in showcase's Rails app, in-process, and in this app, and compares
+them: the counter for several current heats in each database it's given, with and without names,
+and the heat list, plain and with a search. It copies each database first.
 
 ```sh
 bin/compare ~/git/showcase/db/*.sqlite3
 ```
 
-It ignores whitespace, the `<head>`, counter-art URLs (Active Storage signs its own), and the order
-of couples with the same back number: Rails sorts them with Ruby's `sort_by`, which isn't stable.
-It checks that this app keeps back numbers in order.
+It ignores whitespace, the `<head>`, and counter-art URLs, which Active Storage signs. Everything
+else must match, including the order of heats that tie on back number: showcase sorts those by id,
+as this app does. (Ruby's `sort_by` alone keeps ties in order on Linux but not on macOS, so showcase
+now breaks ties explicitly.)
 
 ## Speed
 
