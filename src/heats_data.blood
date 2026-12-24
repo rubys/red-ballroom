@@ -203,15 +203,31 @@ priv fn subject_class(t: Tables, event: EventInfo, e: EntryRow, pro: bool, level
     }
 }
 
-/// `Person#display_name`: `Last, First` as `First Last`.
+/// `Person#display_name`, `name.split(/,\s*/).rotate.join(' ')`: `Last, First` as `First Last`.
+/// Ruby's `split` drops trailing empty parts but keeps the others, so `Last, , First` has a
+/// leading space.
 priv fn display(name: Option<str>) -> Option<str> {
     let .Some(n) = name else { return .None }
     let parts: Vec<str> = []
-    for p in n.split(",") { parts.push(p.trim_start().clone()) }
-    if parts.len() < 2 { return .Some(n.clone()) }
+    let first = true
+    for p in n.split(",") {
+        parts.push(if first { p.clone() } else { p.trim_start().clone() })
+        first = false
+    }
+    while parts.len() > 0 && parts[parts.len() - 1] == "" { let _ = parts.pop() ?? "" }
+    if parts.len() == 0 { return .Some("") }
     let out = ""
-    for i in 1..parts.len() { out = if out == "" { parts[i].clone() } else { "$out ${parts[i]}" } }
+    for i in 1..parts.len() { out = if i == 1 { parts[i].clone() } else { "$out ${parts[i]}" } }
+    if parts.len() == 1 { return .Some(parts[0].clone()) }
     .Some("$out ${parts[0]}")
+}
+
+test "display names as Ruby rotates them" {
+    assert display(.Some("McGhie, , Katelyn")) == .Some(" Katelyn McGhie")
+    assert display(.Some("Ferguson, Julian")) == .Some("Julian Ferguson")
+    assert display(.Some("Cher")) == .Some("Cher")
+    assert display(.Some("Smith,")) == .Some("Smith")
+    assert display(.Some("Doe, Jane, Jr")) == .Some("Jane Jr Doe")
 }
 
 /// `String#blank?`.
@@ -238,6 +254,8 @@ priv struct Subject {
 
 pub fn heats_data(c: red.Context) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error, std.NotFound } {
     let judge_id = std.num.parse_i64(c.segment(0)) ?? 0
+    // `Person.find`, before anything reads the judges' columns that older databases lack.
+    if sql.query_as<Count>("SELECT count(*) AS n FROM people WHERE id = ?", [sql.int(judge_id)])?[0].n == 0 { fail std.NotFound {} }
     let judges = sql.query_as<JudgeInfo>("""
         SELECT people.id, people.name, judges.id AS row_id, judges.sort, judges.show_assignments AS show,
           judges.review_solos AS review, judges.present
@@ -318,11 +336,14 @@ pub fn heats_data(c: red.Context) -> http.Response needs { sql.Db, std.sys.Clock
                 break
             }
             rooms.sort_by { x, y => x.0.cmp(y.0) }
-        } else if subjects.all({ s => (s.heat.category ?? "") == "Solo" }) || setting == 1 {
+        } else if subjects.all({ s => (s.heat.category ?? "") == "Solo" }) {
             rooms.push(("", subjects.clone()))
         } else if subjects.all({ s => s.heat.ballroom is .Some }) {
+            // Stored ballrooms win, even where the category has only one.
             for s in subjects { add_to_room(mut rooms, (s.heat.ballroom ?? "").clone(), s) }
             rooms.sort_by { x, y => x.0.cmp(y.0) }
+        } else if setting == 1 {
+            rooms.push(("", subjects.clone()))
         } else if setting == 2 {
             rooms.push(("A", subjects.filter({ s => (s.heat.lead_type ?? "") != "Student" })))
             rooms.push(("B", subjects.filter({ s => (s.heat.lead_type ?? "") == "Student" })))
