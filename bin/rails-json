@@ -13,13 +13,22 @@ ENV['RAILS_STORAGE'] ||= File.join(showcase, 'storage')
 Dir.chdir(showcase)
 require File.expand_path('config/environment', showcase)
 ActiveRecord::Base.logger = nil
+require_relative 'stable-sort'
+
+# The host bin/compare-json also asks this app with, for full URLs.
+HOST = 'showcase.test'
 
 responses = paths.to_h do |path|
   path_info, query = path.split('?', 2)
-  code, _headers, body = Rails.application.routes.call(
-    'PATH_INFO' => path_info, 'REQUEST_METHOD' => 'GET', 'QUERY_STRING' => query || '',
-    'HTTP_ACCEPT' => 'application/json'
-  )
+  # The router alone doesn't turn a missing record into a 404 the way the full middleware stack does.
+  code, _headers, body = begin
+    Rails.application.routes.call(
+      'PATH_INFO' => path_info, 'REQUEST_METHOD' => 'GET', 'QUERY_STRING' => query || '',
+      'HTTP_ACCEPT' => 'application/json', 'HTTP_HOST' => HOST
+    )
+  rescue ActiveRecord::RecordNotFound
+    [404, {}, ['']]
+  end
   text = +''
   body.each { |part| text << part }
   body.close if body.respond_to?(:close)

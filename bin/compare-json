@@ -31,12 +31,13 @@ def sql(db, query)
   IO.popen(['sqlite3', db, query], &:read).split("\n")
 end
 
-# Every judge, and one who doesn't exist; a whole heat number and a fractional one.
+# Every judge, and one who doesn't exist: the version check for a whole heat number and a fractional
+# one, and the heats.
 def paths_for(db)
   judges = sql(db, "SELECT id FROM people WHERE type = 'Judge' ORDER BY id") + ['999999']
   first = sql(db, "SELECT CAST(min(number) AS INTEGER) FROM heats WHERE number >= 1").first.to_s
   first = '1' if first.empty?
-  judges.flat_map { |j| ["/scores/#{j}/version/#{first}", "/scores/#{j}/version/#{first}.5"] }
+  judges.flat_map { |j| ["/scores/#{j}/version/#{first}", "/scores/#{j}/version/#{first}.5", "/scores/#{j}/heats/data"] }
 end
 
 # The first place two JSON values differ, as [path, rails, blood], or nil.
@@ -93,7 +94,9 @@ ARGV.each_with_index do |original, index|
   begin
     rails.each do |path, response|
       totals['responses'] += 1
-      res = Net::HTTP.get_response(URI("http://127.0.0.1:#{port}#{path}"))
+      res = Net::HTTP.start('127.0.0.1', port, read_timeout: 120) do |http|
+        http.get(path, 'Host' => 'showcase.test')
+      end
       if res.code.to_i != response['status']
         failures << [path, "status #{res.code} vs Rails #{response['status']}"]
         next

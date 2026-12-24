@@ -1,0 +1,924 @@
+/// `GET /scores/:judge/heats/data`, `scores#heats_data`: everything the judges' app needs to score
+/// offline. The heats in the order this judge sees them, everyone and everything they refer to keyed
+/// by id, this judge's scores and preferences, and the heat list's headings and progress.
+namespace showcase
+
+// ---- rows ---------------------------------------------------------------------------------------
+
+@derive(sql.Row, Eq, Show)
+priv struct JudgeInfo {
+    id: i64,
+    name: Option<str>,
+    row_id: Option<i64>,
+    sort: Option<str>,
+    show: Option<str>,
+    review: Option<str>,
+    present: Option<bool>,
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct EventInfo {
+    id: i64,
+    name: Option<str>,
+    open_scoring: Option<str>,
+    closed_scoring: Option<str>,
+    multi_scoring: Option<str>,
+    solo_scoring: Option<str>,
+    heat_range_cat: Option<i64>,
+    assign_judges: Option<i64>,
+    backnums: Option<bool>,
+    track_ages: Option<bool>,
+    ballrooms: Option<i64>,
+    column_order: Option<i64>,
+    judge_comments: Option<bool>,
+    pro_am: Option<str>,
+    student_judge_assignments: Option<bool>,
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct PersonRow { id: i64, name: Option<str>, back: Option<i64>, kind: Option<str>, studio_id: Option<i64> }
+
+@derive(sql.Row, Eq, Show)
+priv struct NamedRow { id: i64, name: Option<str> }
+
+@derive(sql.Row, Eq, Show)
+priv struct EntryRow {
+    id: i64,
+    lead_id: i64,
+    follow_id: i64,
+    instructor_id: Option<i64>,
+    studio_id: Option<i64>,
+    age_id: Option<i64>,
+    level_id: Option<i64>,
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct SoloRow { id: i64, heat_id: i64, combo_dance_id: Option<i64> }
+
+@derive(sql.Row, Eq, Show)
+priv struct FormationRow { id: i64, solo_id: i64, person_id: i64, on_floor: Option<bool> }
+
+@derive(sql.Row, Eq, Show)
+priv struct ScoreRow {
+    id: i64,
+    heat_id: Option<i64>,
+    judge_id: i64,
+    person_id: Option<i64>,
+    value: Option<str>,
+    good: Option<str>,
+    bad: Option<str>,
+    comments: Option<str>,
+    slot: Option<i64>,
+    created_at: Option<str>,
+    updated_at: Option<str>,
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct MultiRow { dance_id: i64, parent_id: i64 }
+
+@derive(sql.Row, Eq, Show)
+priv struct FeedbackRow { id: i64, value: Option<str>, abbr: Option<str>, position: Option<i64> }
+
+@derive(sql.Row, Eq, Show)
+priv struct CategoryScoring { id: i64, name: Option<str>, use_category_scoring: Option<bool> }
+
+@derive(sql.Row, Eq, Show)
+priv struct FirstHeat { entry_id: i64, heat_id: i64 }
+
+@derive(sql.Row, Eq, Show)
+priv struct Number { number: Option<f64> }
+
+@derive(sql.Row, Eq, Show)
+priv struct Count { n: i64 }
+
+/// Everything `heats_data` reads.
+priv struct Tables {
+    people: Vec<PersonRow>,
+    studios: Vec<NamedRow>,
+    entries: Vec<EntryRow>,
+    ages: Vec<NamedRow>,
+    levels: Vec<NamedRow>,
+    solos: Vec<SoloRow>,
+    formations: Vec<FormationRow>,
+    scores: Vec<ScoreRow>,
+    multis: Vec<MultiRow>,
+    first_heats: Vec<FirstHeat>,
+}
+
+priv fn tables() -> Tables needs { sql.Db } fails { sql.Error } {
+    Tables {
+        people: sql.query_as<PersonRow>("SELECT id, name, back, type AS kind, studio_id FROM people ORDER BY id", [])?,
+        studios: sql.query_as<NamedRow>("SELECT id, name FROM studios ORDER BY id", [])?,
+        entries: sql.query_as<EntryRow>("SELECT id, lead_id, follow_id, instructor_id, studio_id, age_id, level_id FROM entries ORDER BY id", [])?,
+        ages: sql.query_as<NamedRow>("SELECT id, category AS name FROM ages ORDER BY id", [])?,
+        levels: sql.query_as<NamedRow>("SELECT id, name FROM levels ORDER BY id", [])?,
+        solos: sql.query_as<SoloRow>("SELECT id, heat_id, combo_dance_id FROM solos ORDER BY heat_id, id", [])?,
+        formations: sql.query_as<FormationRow>("SELECT id, solo_id, person_id, on_floor FROM formations ORDER BY solo_id, id", [])?,
+        scores: sql.query_as<ScoreRow>("""
+            SELECT id, heat_id, judge_id, person_id, value, good, bad, comments, slot, created_at, updated_at
+            FROM scores ORDER BY id
+            """, [])?,
+        multis: sql.query_as<MultiRow>("SELECT dance_id, parent_id FROM multis ORDER BY id", [])?,
+        first_heats: sql.query_as<FirstHeat>("SELECT entry_id, min(id) AS heat_id FROM heats GROUP BY entry_id ORDER BY entry_id", [])?,
+    }
+}
+
+// ---- lookups ------------------------------------------------------------------------------------
+
+/// The index of the row with `id` in rows sorted by it.
+priv fn by_id<T>(rows: Vec<T>, id: i64, key: |T| -> i64) -> Option<u64> {
+    let lo = 0u64
+    let hi = rows.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if key(rows[mid]) < id { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < rows.len() && key(rows[lo]) == id { .Some(lo) } else { .None }
+}
+
+priv fn person(t: Tables, id: i64) -> Option<PersonRow> {
+    match by_id(t.people, id, { p => p.id }) { .Some(i) => .Some(t.people[i].clone()), .None => .None }
+}
+
+priv fn kind(t: Tables, id: i64) -> str {
+    match person(t, id) { .Some(p) => (p.kind ?? "").clone(), .None => "" }
+}
+
+priv fn solo_of(t: Tables, heat_id: i64) -> Option<SoloRow> {
+    for s in t.solos { if s.heat_id == heat_id { return .Some(s.clone()) } }
+    .None
+}
+
+/// `Entry#subject`: the student of a couple; for a studio formation, the first student in the
+/// formation of the entry's first heat, or else its first member.
+priv fn entry_subject(t: Tables, e: EntryRow) -> i64 {
+    if kind(t, e.lead_id) == "Professional" { return e.follow_id }
+    if e.lead_id != 0 { return e.lead_id }
+    if e.follow_id != 0 { return e.follow_id }
+    let .Some(f) = by_id(t.first_heats, e.id, { h => h.entry_id }) else { return 0 }
+    let .Some(solo) = solo_of(t, t.first_heats[f].heat_id) else { return 0 }
+    let first: Option<i64> = .None
+    for m in t.formations {
+        if m.solo_id != solo.id { continue }
+        if first is .None { first = .Some(m.person_id) }
+        if kind(t, m.person_id) == "Student" { return m.person_id }
+    }
+    first ?? 0
+}
+
+priv fn name_of(rows: Vec<NamedRow>, id: Option<i64>) -> str {
+    let .Some(n) = id else { return "" }
+    match by_id(rows, n, { r => r.id }) { .Some(i) => (rows[i].name ?? "").clone(), .None => "" }
+}
+
+/// `Level#initials`.
+priv fn level_initials(t: Tables, id: Option<i64>) -> str {
+    if id == .Some(0) { return "*" }
+    let name = name_of(t.levels, id)
+    let out = ""
+    for i in 0..std.text.len(name) {
+        let b = std.text.byte(name, i)
+        if (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) { std.text.push_byte(mut out, b) }
+    }
+    out
+}
+
+/// `Entry#subject_lvlcat` (with `level`) and `Entry#subject_category` (without).
+priv fn subject_class(t: Tables, event: EventInfo, e: EntryRow, pro: bool, level: bool) -> str {
+    if pro { return if level { "- PRO -" } else { "-" } }
+    let follow_pro = kind(t, e.follow_id) == "Professional"
+    let lead_pro = kind(t, e.lead_id) == "Professional"
+    let who = if (event.pro_am ?? "") == "G" {
+        if follow_pro { "G" } else if lead_pro { "L" } else { "AC" }
+    } else {
+        if follow_pro { "L" } else if lead_pro { "F" } else { "AC" }
+    }
+    let age = name_of(t.ages, e.age_id)
+    let initials = level_initials(t, e.level_id)
+    let ages = event.track_ages ?? false
+    if level {
+        if ages { "$who - $initials - $age" } else { "$who - $initials" }
+    } else {
+        if ages { "$who - $age" } else { who }
+    }
+}
+
+/// `Person#display_name`: `Last, First` as `First Last`.
+priv fn display(name: Option<str>) -> Option<str> {
+    let .Some(n) = name else { return .None }
+    let parts: Vec<str> = []
+    for p in n.split(",") { parts.push(p.trim_start().clone()) }
+    if parts.len() < 2 { return .Some(n.clone()) }
+    let out = ""
+    for i in 1..parts.len() { out = if out == "" { parts[i].clone() } else { "$out ${parts[i]}" } }
+    .Some("$out ${parts[0]}")
+}
+
+/// `String#blank?`.
+priv fn blank(s: Option<str>) -> bool { (s ?? "").trim() == "" }
+
+/// A sorted, deduplicated copy.
+priv fn unique(ids: Vec<i64>) -> Vec<i64> {
+    let sorted = ids.clone()
+    sorted.sort_by { a, b => a.cmp(b) }
+    let out: Vec<i64> = []
+    for id in sorted { if out.len() == 0 || out[out.len() - 1] != id { out.push(id) } }
+    out
+}
+
+// ---- the action ---------------------------------------------------------------------------------
+
+/// A heat as this action sees it.
+priv struct Subject {
+    heat: ListedHeat,
+    entry: EntryRow,
+    /// This judge has a score for it (an assignment, when judges are assigned).
+    assigned: bool,
+}
+
+pub fn heats_data(c: red.Context) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error, std.NotFound } {
+    let judge_id = std.num.parse_i64(c.segment(0)) ?? 0
+    let judges = sql.query_as<JudgeInfo>("""
+        SELECT people.id, people.name, judges.id AS row_id, judges.sort, judges.show_assignments AS show,
+          judges.review_solos AS review, judges.present
+        FROM people LEFT JOIN judges ON judges.id = (SELECT min(id) FROM judges WHERE person_id = people.id)
+        WHERE people.id = ?
+        """, [sql.int(judge_id)])?
+    if judges.len() == 0 { fail std.NotFound {} }
+    let judge = judges[0].clone()
+    let events = sql.query_as<EventInfo>("""
+        SELECT id, name, open_scoring, closed_scoring, multi_scoring, solo_scoring, heat_range_cat,
+          assign_judges, backnums, track_ages, ballrooms, column_order, judge_comments, pro_am,
+          student_judge_assignments
+        FROM events LIMIT 1
+        """, [])?
+    if events.len() == 0 { fail std.NotFound {} }
+    let event = events[0].clone()
+    let t = tables()?
+    let data = agenda_data()?
+    let cats = all_cats(data)
+    let judge_count = sql.query_as<Count>("SELECT count(*) AS n FROM people WHERE type = 'Judge'", [])?[0].n
+    let has_judge = judge.row_id is .Some
+    let sort_order = if has_judge { (judge.sort ?? "back").clone() } else { "back" }
+    let show_setting = if has_judge { (judge.show ?? "first").clone() } else { "first" }
+    let show = if (event.assign_judges ?? 0) > 0 && show_setting != "mixed" && judge_count > 1 { show_setting.clone() } else { "mixed" }
+    let style = if c.query("style") != "" { c.query("style") } else { "radio" }
+
+    // Scheduled heats, by number, each number in the order this judge sees it.
+    let listed = listed_heats()?
+    let everything = heat_groups(listed)
+    let scheduled = listed.filter({ h => h.number >= 1.0 })
+    let full_agenda: Option<Agenda> = .None
+    let ordered: Vec<Subject> = []
+    let i = 0u64
+    while i < scheduled.len() {
+        let number = scheduled[i].number
+        let subjects: Vec<Subject> = []
+        while i < scheduled.len() && scheduled[i].number == number {
+            let h = scheduled[i].clone()
+            let entry = match by_id(t.entries, h.entry_id, { e => e.id }) { .Some(k) => t.entries[k].clone(), .None => fail std.NotFound {} }
+            let assigned = t.scores.any({ s => s.heat_id == .Some(h.id) && s.judge_id == judge.id })
+            subjects.push(Subject { heat: h, entry, assigned })
+            i = i + 1
+        }
+        let mixed = show == "mixed"
+        subjects.sort_by { a, b =>
+            if !mixed {
+                let pa = if a.assigned { 0i64 } else { 1 }
+                let pb = if b.assigned { 0i64 } else { 1 }
+                let p = pa.cmp(pb)
+                if p != .Equal { return p }
+            }
+            let d = (a.heat.dance_id ?? 0).cmp(b.heat.dance_id ?? 0)
+            if d != .Equal { return d }
+            (a.heat.back ?? 0).cmp(b.heat.back ?? 0)
+        }
+
+        // `sort_and_group_subjects`: into ballrooms.
+        let setting = match dance_category(data, cats, subjects[0].heat) {
+            .Some(dc) => dc.1 ?? (event.ballrooms ?? 1),
+            .None => event.ballrooms ?? 1,
+        }
+        let rooms: Vec<(str, Vec<Subject>)> = []
+        if setting >= 3 && subjects.any({ s => blank(s.heat.ballroom) }) {
+            // Rotating ballrooms: as the agenda assigned them, in its order.
+            if full_agenda is .None {
+                let now = std.sys.Clock.wall().ns / 1_000_000_000
+                full_agenda = .Some(agenda(current_event()?, data, everything, now / 86_400, now))
+            }
+            let a = full_agenda ?? fail std.NotFound {}
+            for g in 0..everything.len() {
+                if std.f64.abs(everything[g][0].number) != number { continue }
+                for k in a.order[g] {
+                    let id = everything[g][k].id
+                    for s in subjects {
+                        if s.heat.id == id { add_to_room(mut rooms, a.rooms[g][k], s) }
+                    }
+                }
+                break
+            }
+            rooms.sort_by { x, y => x.0.cmp(y.0) }
+        } else if subjects.all({ s => (s.heat.category ?? "") == "Solo" }) || setting == 1 {
+            rooms.push(("", subjects.clone()))
+        } else if subjects.all({ s => s.heat.ballroom is .Some }) {
+            for s in subjects { add_to_room(mut rooms, (s.heat.ballroom ?? "").clone(), s) }
+            rooms.sort_by { x, y => x.0.cmp(y.0) }
+        } else if setting == 2 {
+            rooms.push(("A", subjects.filter({ s => (s.heat.lead_type ?? "") != "Student" })))
+            rooms.push(("B", subjects.filter({ s => (s.heat.lead_type ?? "") == "Student" })))
+        } else {
+            rooms.push(("", subjects.clone()))
+        }
+        for r in rooms {
+            let room = r.1.clone()
+            if sort_order == "level" {
+                room.sort_by { a, b =>
+                    let pa = if !mixed && a.assigned { 0i64 } else { 1 }
+                    let pb = if !mixed && b.assigned { 0i64 } else { 1 }
+                    let p = pa.cmp(pb)
+                    if p != .Equal { return p }
+                    let l = (a.entry.level_id ?? 0).cmp(b.entry.level_id ?? 0)
+                    if l != .Equal { return l }
+                    let g = (a.entry.age_id ?? 0).cmp(b.entry.age_id ?? 0)
+                    if g != .Equal { return g }
+                    (a.heat.back ?? 0).cmp(b.heat.back ?? 0)
+                }
+            }
+            for s in room { ordered.push(s.clone()) }
+        }
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    write_event(mut w, event)
+    write_judge(mut w, judge, sort_order, show_setting)
+    let combine = event.heat_range_cat == .Some(1)
+    write_heats(mut w, data, cats, event, ordered, combine)
+    write_records(mut w, t, data, event, ordered, judge.id)
+    write_lists(mut w, t, data, event, ordered, judge.id, judge_count, style, combine)?
+    let assign = (event.assign_judges ?? 0) != 0 && style != "emcee" && judge_count > 1
+    write_meta(mut w, c, judge.id, style, sort_order, show_setting, combine, assign)
+    w.key("max_updated_at")
+    let version = version_stamp(judge.id)?
+    w.value(version)
+    w.end_object()
+    http.Response.text(200, w.finish()).with_content_type("application/json; charset=utf-8")
+}
+
+priv fn add_to_room(mut rooms: Vec<(str, Vec<Subject>)>, room: str, s: Subject) {
+    for k in 0..rooms.len() {
+        if rooms[k].0 == room { rooms[k].1.push(s.clone()); return }
+    }
+    rooms.push((room.clone(), [s.clone()]))
+}
+
+/// `Person#scoring_version_metadata[:max_updated_at]`.
+priv fn version_stamp(judge: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let stamps = sql.query_as<UpdatedAt>("""
+        SELECT (SELECT max(updated_at) FROM heats WHERE number >= 1) AS stamp
+        UNION ALL SELECT updated_at FROM people WHERE id = ?
+        UNION ALL SELECT updated_at FROM events
+        """, [sql.int(judge)])?
+    let newest: Option<str> = .None
+    for s in stamps {
+        if s.stamp is .Some(t) && (newest is .None || t > (newest ?? "")) { newest = .Some(t.clone()) }
+    }
+    match newest { .Some(t) => .Some(iso_millis(t)), .None => .None }
+}
+
+// ---- writing ------------------------------------------------------------------------------------
+
+priv fn write_event(mut w: std.json.Writer, e: EventInfo) {
+    w.key("event")
+    w.begin_object()
+    w.field_i64("id", e.id)
+    w.field("name", e.name)
+    w.field("open_scoring", e.open_scoring)
+    w.field("closed_scoring", e.closed_scoring)
+    w.field("multi_scoring", e.multi_scoring)
+    w.field("solo_scoring", e.solo_scoring)
+    w.field("heat_range_cat", e.heat_range_cat)
+    w.field("assign_judges", e.assign_judges)
+    w.field("backnums", e.backnums)
+    w.field("track_ages", e.track_ages)
+    w.field("ballrooms", e.ballrooms)
+    w.field("column_order", e.column_order)
+    w.field("judge_comments", e.judge_comments)
+    w.field("pro_am", e.pro_am)
+    w.field("student_judge_assignments", e.student_judge_assignments)
+    w.end_object()
+}
+
+priv fn write_judge(mut w: std.json.Writer, j: JudgeInfo, sort_order: str, show: str) {
+    let has = j.row_id is .Some
+    w.key("judge")
+    w.begin_object()
+    w.field_i64("id", j.id)
+    w.field("name", j.name)
+    w.field("display_name", display(j.name))
+    w.field_str("sort_order", sort_order)
+    w.field_str("show_assignments", show)
+    let review: Option<str> = if has && j.review is .Some(r) { .Some(std.text.ascii_lower_str(r)) } else { .None }
+    w.field("review_solos", review)
+    // `Person#present?`: the judge's own flag, or true without one.
+    if has { w.field("present", j.present) } else { w.field_bool("present", true) }
+    w.end_object()
+}
+
+/// `Event#scoring_for`.
+priv fn scoring_for(e: EventInfo, category: str) -> Option<str> {
+    if category == "Solo" { return e.solo_scoring.clone() }
+    if category == "Multi" { return e.multi_scoring.clone() }
+    if category == "Closed" {
+        let follows = (e.closed_scoring ?? "") == "=" || (e.heat_range_cat ?? 0) > 0
+        return if follows { e.open_scoring.clone() } else { e.closed_scoring.clone() }
+    }
+    e.open_scoring.clone()
+}
+
+priv fn number_value(mut w: std.json.Writer, n: f64) {
+    if n == n.to_i64().to_f64() { w.i64(n.to_i64()) } else { w.f64(n) }
+}
+
+priv fn write_heats(mut w: std.json.Writer, data: AgendaData, cats: Vec<Cat>, event: EventInfo, ordered: Vec<Subject>, combine: bool) {
+    w.key("heats")
+    w.begin_array()
+    let start = 0u64
+    while start < ordered.len() {
+        let number = ordered[start].heat.number
+        let end = start
+        while end < ordered.len() && ordered[end].heat.number == number { end = end + 1 }
+        let same_dance = ordered[start].heat.dance_id == ordered[end - 1].heat.dance_id
+        for k in start..end {
+            let h = ordered[k].heat.clone()
+            let category = (h.category ?? "").clone()
+            let label = if same_dance { h.dance ?? "" } else {
+                match dance_category(data, cats, h) { .Some(dc) => dc.0, .None => "" }
+            }
+            let dance_string = "$category $label"
+            if combine && (category == "Open" || category == "Closed") {
+                dance_string = drop_first_word(dance_string)
+            }
+            let d: Option<DanceRow> = match find_dance(data.dances, h.dance_id ?? 0) { .Some(di) => .Some(data.dances[di].clone()), .None => .None }
+            let scoring_category: Option<i64> = match d {
+                .None => .None,
+                .Some(x) => if category == "Closed" { x.closed_category_id }
+                    else if category == "Open" { or(x.open_category_id, x.pro_open_category_id) }
+                    else if category == "Solo" { or(x.solo_category_id, x.pro_solo_category_id) }
+                    else if category == "Multi" { or(x.multi_category_id, x.pro_multi_category_id) }
+                    else { .None },
+            }
+            w.begin_object()
+            w.field_i64("id", h.id)
+            w.key("number")
+            number_value(mut w, h.number)
+            w.field("dance_id", h.dance_id)
+            w.field_i64("entry_id", h.entry_id)
+            w.field("solo_id", h.solo_id)
+            w.field("category", h.category)
+            w.field("ballroom", h.ballroom)
+            w.field_str("dance_string", dance_string)
+            w.field("category_scoring_category_id", scoring_category)
+            w.field("scoring_type", scoring_for(event, category))
+            w.end_object()
+        }
+        start = end
+    }
+    w.end_array()
+}
+
+/// `sub(/^\w+ /, '')`.
+priv fn drop_first_word(s: str) -> str {
+    let n = std.text.len(s)
+    let i = 0u64
+    while i < n {
+        let b = std.text.byte(s, i)
+        let word = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+        if !word { break }
+        i = i + 1
+    }
+    if i > 0 && i < n && std.text.byte(s, i) == 32u8 { s[(i + 1)..n].clone() } else { s.clone() }
+}
+
+priv fn write_records(mut w: std.json.Writer, t: Tables, data: AgendaData, event: EventInfo, ordered: Vec<Subject>, judge: i64) {
+    // Who and what the heats refer to.
+    let people_ids: Vec<i64> = []
+    let entry_ids: Vec<i64> = []
+    let dance_ids: Vec<i64> = []
+    let solo_ids: Vec<i64> = []
+    let heat_ids: Vec<i64> = []
+    for s in ordered {
+        heat_ids.push(s.heat.id)
+        if s.heat.dance_id is .Some(d) { dance_ids.push(d) }
+        entry_ids.push(s.entry.id)
+        people_ids.push(s.entry.lead_id)
+        people_ids.push(s.entry.follow_id)
+        if s.entry.instructor_id is .Some(p) { people_ids.push(p) }
+        if solo_of(t, s.heat.id) is .Some(solo) {
+            solo_ids.push(solo.id)
+            if solo.combo_dance_id is .Some(d) { dance_ids.push(d) }
+        }
+    }
+    let solo_set = unique(solo_ids)
+    let formations = t.formations.filter({ f => by_id_in(solo_set, f.solo_id) })
+    for f in formations { people_ids.push(f.person_id) }
+    let people_set = unique(people_ids).filter({ id => person(t, id) is .Some })
+    let studio_ids: Vec<i64> = []
+    for id in people_set {
+        if person(t, id) is .Some(p) && p.studio_id is .Some(s) && by_id(t.studios, s, { r => r.id }) is .Some { studio_ids.push(s) }
+    }
+    let entries = unique(entry_ids)
+    let age_ids: Vec<i64> = []
+    let level_ids: Vec<i64> = []
+    for id in entries {
+        if by_id(t.entries, id, { e => e.id }) is .Some(k) {
+            let e = t.entries[k].clone()
+            if e.age_id is .Some(a) && by_id(t.ages, a, { r => r.id }) is .Some { age_ids.push(a) }
+            if e.level_id is .Some(l) && by_id(t.levels, l, { r => r.id }) is .Some { level_ids.push(l) }
+        }
+    }
+
+    w.key("people")
+    w.begin_object()
+    for id in people_set {
+        let .Some(p) = person(t, id) else { continue }
+        w.key("$id")
+        w.begin_object()
+        w.field_i64("id", p.id)
+        w.field("name", p.name)
+        w.field("display_name", display(p.name))
+        w.field("back", p.back)
+        w.field("type", p.kind)
+        w.field("studio_id", p.studio_id)
+        w.end_object()
+    }
+    w.end_object()
+
+    w.key("studios")
+    w.begin_object()
+    for id in unique(studio_ids) {
+        w.key("$id")
+        w.begin_object()
+        w.field_i64("id", id)
+        w.field("name", name_or_none(t.studios, id))
+        w.end_object()
+    }
+    w.end_object()
+
+    w.key("entries")
+    w.begin_object()
+    for id in entries {
+        let .Some(k) = by_id(t.entries, id, { e => e.id }) else { continue }
+        let e = t.entries[k].clone()
+        let pro = kind(t, entry_subject(t, e)) != "Student"
+        w.key("$id")
+        w.begin_object()
+        w.field_i64("id", e.id)
+        w.field_i64("lead_id", e.lead_id)
+        w.field_i64("follow_id", e.follow_id)
+        w.field("instructor_id", e.instructor_id)
+        w.field("studio_id", e.studio_id)
+        w.field("age_id", e.age_id)
+        w.field("level_id", e.level_id)
+        w.field_bool("pro", pro)
+        let level_name = if pro { "Professional" } else if e.lead_id == 0 { "Studio Formation" } else { name_of(t.levels, e.level_id) }
+        w.field_str("level_name", level_name)
+        w.field_str("subject_lvlcat", subject_class(t, event, e, pro, true))
+        w.field_str("subject_category", subject_class(t, event, e, pro, false))
+        w.end_object()
+    }
+    w.end_object()
+
+    w.key("dances")
+    w.begin_object()
+    for id in unique(dance_ids) {
+        let .Some(di) = find_dance(data.dances, id) else { continue }
+        let d = data.dances[di].clone()
+        let scrutineering = (d.semi_finals ?? false) || t.multis.any({ m => m.dance_id == id && parent_semi_finals(data, m.parent_id) })
+        w.key("$id")
+        w.begin_object()
+        w.field_i64("id", d.id)
+        w.field("name", d.name)
+        w.field("order", d.position)
+        w.field("heat_length", d.heat_length)
+        w.field("semi_finals", d.semi_finals)
+        w.field_bool("uses_scrutineering", scrutineering)
+        w.field("closed_category_id", d.closed_category_id)
+        w.field("open_category_id", d.open_category_id)
+        w.field("solo_category_id", d.solo_category_id)
+        w.field("multi_category_id", d.multi_category_id)
+        w.field("pro_open_category_id", d.pro_open_category_id)
+        w.field("pro_solo_category_id", d.pro_solo_category_id)
+        w.field("pro_multi_category_id", d.pro_multi_category_id)
+        w.end_object()
+    }
+    w.end_object()
+
+    w.key("ages")
+    w.begin_object()
+    for id in unique(age_ids) {
+        w.key("$id")
+        w.begin_object()
+        w.field_i64("id", id)
+        w.field("category", name_or_none(t.ages, id))
+        w.end_object()
+    }
+    w.end_object()
+
+    w.key("levels")
+    w.begin_object()
+    for id in unique(level_ids) {
+        w.key("$id")
+        w.begin_object()
+        w.field_i64("id", id)
+        w.field("name", name_or_none(t.levels, id))
+        w.field_str("initials", level_initials(t, .Some(id)))
+        w.end_object()
+    }
+    w.end_object()
+
+    w.key("solos")
+    w.begin_object()
+    for s in t.solos {
+        if !by_id_in(solo_set, s.id) { continue }
+        w.key("${s.id}")
+        w.begin_object()
+        w.field_i64("id", s.id)
+        w.field("combo_dance_id", s.combo_dance_id)
+        w.end_object()
+    }
+    w.end_object()
+
+    w.key("formations")
+    w.begin_object()
+    for f in formations {
+        w.key("${f.id}")
+        w.begin_object()
+        w.field_i64("id", f.id)
+        w.field_i64("solo_id", f.solo_id)
+        w.field_i64("person_id", f.person_id)
+        w.field("on_floor", f.on_floor)
+        w.end_object()
+    }
+    w.end_object()
+
+    // Every judge's scores for these heats, and this judge's category scores.
+    let heat_set = unique(heat_ids)
+    w.key("scores")
+    w.begin_object()
+    for s in t.scores {
+        let keep = match s.heat_id {
+            .Some(h) => by_id_in(heat_set, h) || (h < 0 && s.judge_id == judge),
+            .None => false,
+        }
+        if !keep { continue }
+        w.key("${s.id}")
+        w.begin_object()
+        w.field_i64("id", s.id)
+        w.field("heat_id", s.heat_id)
+        w.field_i64("judge_id", s.judge_id)
+        w.field("person_id", s.person_id)
+        w.field("value", s.value)
+        w.field("good", s.good)
+        w.field("bad", s.bad)
+        w.end_object()
+    }
+    w.end_object()
+}
+
+priv fn by_id_in(sorted: Vec<i64>, id: i64) -> bool { by_id(sorted, id, { x => x }) is .Some }
+
+priv fn parent_semi_finals(data: AgendaData, parent: i64) -> bool {
+    match find_dance(data.dances, parent) { .Some(di) => data.dances[di].semi_finals ?? false, .None => false }
+}
+
+priv fn write_lists(mut w: std.json.Writer, t: Tables, data: AgendaData, event: EventInfo, ordered: Vec<Subject>, judge: i64, judge_count: i64, style: str, combine: bool) needs { sql.Db } fails { sql.Error } {
+    let feedbacks = sql.query_as<FeedbackRow>("SELECT id, value, abbr, \"order\" AS position FROM feedbacks ORDER BY id", [])?
+    w.key("feedbacks")
+    w.begin_array()
+    for f in feedbacks {
+        w.begin_object()
+        w.field_i64("id", f.id)
+        w.field("value", f.value)
+        w.field("abbr", f.abbr)
+        w.field("order", f.position)
+        w.end_object()
+    }
+    w.end_array()
+
+    // `validate_feedbacks`.
+    w.key("feedback_errors")
+    w.begin_array()
+    let seen: Vec<(str, str)> = []
+    for f in feedbacks {
+        let value = (f.value ?? "").clone()
+        if blank(f.abbr) {
+            w.str("Feedback \"$value\" has an empty abbreviation")
+            continue
+        }
+        let abbr = (f.abbr ?? "").clone()
+        let earlier: Option<str> = .None
+        for s in seen { if s.0 == abbr { earlier = .Some(s.1.clone()) } }
+        match earlier {
+            .Some(other) => w.str("Duplicate abbreviation \"$abbr\" used by both \"$other\" and \"$value\""),
+            .None => seen.push((abbr, value)),
+        }
+    }
+    w.end_array()
+
+    let categories = sql.query_as<CategoryScoring>("SELECT id, name, use_category_scoring FROM categories ORDER BY id", [])?
+    w.key("categories")
+    w.begin_object()
+    for c in categories {
+        w.key("${c.id}")
+        w.begin_object()
+        w.field_i64("id", c.id)
+        w.field("name", c.name)
+        w.field("use_category_scoring", c.use_category_scoring)
+        w.end_object()
+    }
+    w.end_object()
+
+    w.key("category_score_assignments")
+    w.begin_object()
+    for c in categories {
+        w.key("${c.id}")
+        w.begin_array()
+        let listed: Vec<i64> = []
+        for s in t.scores {
+            if s.judge_id == judge && s.heat_id == .Some(-c.id) && s.person_id is .Some(p) && !listed.any({ x => x == p }) {
+                listed.push(p)
+                w.i64(p)
+            }
+        }
+        w.end_array()
+    }
+    w.end_object()
+
+    // The heat list's headings: a category's name at the first heat of each run of it.
+    w.key("agenda")
+    w.begin_object()
+    let headings: Vec<(str, str)> = []
+    let last: Option<i64> = .None
+    for s in ordered {
+        let d: Option<DanceRow> = match find_dance(data.dances, s.heat.dance_id ?? 0) { .Some(di) => .Some(data.dances[di].clone()), .None => .None }
+        let category = s.heat.category ?? ""
+        let id: Option<i64> = match d {
+            .None => .None,
+            .Some(x) => if combine { or(or(existing(data, x.open_category_id), existing(data, x.closed_category_id)), existing(data, x.solo_category_id)) }
+                else if category == "Open" { existing(data, x.open_category_id) }
+                else if category == "Closed" { existing(data, x.closed_category_id) }
+                else if category == "Solo" { existing(data, x.solo_category_id) }
+                else if category == "Multi" { existing(data, x.multi_category_id) }
+                else { .None },
+        }
+        if id != last {
+            let name = match id {
+                .Some(n) => { let found = "Uncategorized"; for c in categories { if c.id == n { found = (c.name ?? "Uncategorized").clone() } }; found }
+                .None => "Uncategorized",
+            }
+            let key = heat_number(s.heat.number)
+            let replaced = false
+            for k in 0..headings.len() { if headings[k].0 == key { headings[k].1 = name.clone(); replaced = true } }
+            if !replaced { headings.push((key, name)) }
+            last = id
+        }
+    }
+    for h in headings { w.field_str(h.0, h.1) }
+    w.end_object()
+
+    // Heat numbers this judge has scored, with the scores.
+    let assign = (event.assign_judges ?? 0) != 0 && style != "emcee" && judge_count > 1
+    let numbers: Vec<f64> = []
+    for s in ordered { if numbers.len() == 0 || numbers[numbers.len() - 1] != s.heat.number { numbers.push(s.heat.number) } }
+    let scored = scored_scores(t, judge)?
+    w.key("unassigned")
+    w.begin_array()
+    if assign {
+        let ids = if event.student_judge_assignments ?? false { categories.filter({ c => c.use_category_scoring ?? false }).map({ c => c.id }) } else { [] }
+        let query = if ids.len() > 0 {
+            let list = std.text.join(ids.map({ n => "$n" }), ", ")
+            "SELECT DISTINCT heats.number FROM heats LEFT OUTER JOIN scores ON scores.heat_id = heats.id INNER JOIN dances ON dances.id = heats.dance_id WHERE heats.category IN ('Open', 'Closed') AND scores.id IS NULL AND NOT (dances.closed_category_id IN ($list))"
+        } else {
+            "SELECT DISTINCT heats.number FROM heats LEFT OUTER JOIN scores ON scores.heat_id = heats.id WHERE heats.category IN ('Open', 'Closed') AND scores.id IS NULL"
+        }
+        for n in sql.query_as<Number>(query, [])? { if n.number is .Some(x) && x > 0.0 { w.f64(x) } }
+    }
+    w.end_array()
+
+    w.key("scored")
+    w.begin_object()
+    for group in scored {
+        w.key("${group.0}")
+        w.begin_array()
+        for s in group.1 { write_score(mut w, s) }
+        w.end_array()
+    }
+    w.end_object()
+
+    w.key("missed")
+    w.begin_array()
+    if assign && t.scores.any({ s => s.judge_id == judge }) {
+        let empty = sql.query_as<Number>("""
+            SELECT DISTINCT heats.number FROM scores LEFT OUTER JOIN heats ON heats.id = scores.heat_id
+            WHERE scores.judge_id = ? AND scores.good IS NULL AND scores.bad IS NULL AND scores.value IS NULL
+            """, [sql.int(judge)])?
+        for n in empty { match n.number { .Some(x) => w.f64(x), .None => w.null() } }
+        let solos = sql.query_as<Number>("SELECT heats.number FROM solos LEFT OUTER JOIN heats ON heats.id = solos.heat_id", [])?
+        for n in solos {
+            let found = match n.number { .Some(x) => scored.any({ g => g.0 == x }), .None => false }
+            if !found { match n.number { .Some(x) => w.f64(x), .None => w.null() } }
+        }
+    } else {
+        // `scored` is keyed by `number.to_f` but looked up by an integer for whole numbers, which
+        // never matches: whole heat numbers are always listed.
+        for n in numbers {
+            if n == n.to_i64().to_f64() { w.i64(n.to_i64()); continue }
+            let count = ordered.filter({ s => s.heat.number == n }).len()
+            let done = false
+            for g in scored { if g.0 == n { done = g.1.len() == count } }
+            if !done { w.f64(n) }
+        }
+    }
+    w.end_array()
+}
+
+/// Ruby's `a || b` for two options.
+priv fn or(a: Option<i64>, b: Option<i64>) -> Option<i64> { if a is .Some { a } else { b } }
+
+/// An id that names a category, or none.
+priv fn existing(data: AgendaData, id: Option<i64>) -> Option<i64> {
+    let .Some(n) = id else { return .None }
+    if data.categories.any({ c => c.id == n }) { .Some(n) } else { .None }
+}
+
+/// This judge's scores with something in them, by their heat's number as a float, in the order the
+/// numbers first appear.
+priv fn scored_scores(t: Tables, judge: i64) -> Vec<(f64, Vec<ScoreRow>)> needs { sql.Db } fails { sql.Error } {
+    let numbers = sql.query_as<HeatNumber>("SELECT id, number FROM heats ORDER BY id", [])?
+    let out: Vec<(f64, Vec<ScoreRow>)> = []
+    for s in t.scores {
+        if s.judge_id != judge { continue }
+        let .Some(h) = s.heat_id else { continue }
+        if h <= 0 { continue }
+        if s.value is .None && s.comments is .None && s.good is .None && s.bad is .None { continue }
+        let .Some(k) = by_id(numbers, h, { r => r.id }) else { continue }
+        let n = numbers[k].number ?? 0.0
+        let placed = false
+        for g in 0..out.len() { if out[g].0 == n { out[g].1.push(s.clone()); placed = true; break } }
+        if !placed { out.push((n, [s.clone()])) }
+    }
+    out
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct HeatNumber { id: i64, number: Option<f64> }
+
+priv fn json_stamp(stored: Option<str>) -> Option<str> {
+    match stored { .Some(t) => .Some(iso_millis(t)), .None => .None }
+}
+
+priv fn name_or_none(rows: Vec<NamedRow>, id: i64) -> Option<str> {
+    match by_id(rows, id, { r => r.id }) { .Some(k) => rows[k].name.clone(), .None => .None }
+}
+
+/// A score as Rails writes a record in JSON: every column.
+priv fn write_score(mut w: std.json.Writer, s: ScoreRow) {
+    w.begin_object()
+    w.field_i64("id", s.id)
+    w.field("bad", s.bad)
+    w.field("comments", s.comments)
+    w.field("created_at", json_stamp(s.created_at))
+    w.field("good", s.good)
+    w.field("heat_id", s.heat_id)
+    w.field_i64("judge_id", s.judge_id)
+    w.field("person_id", s.person_id)
+    w.field("slot", s.slot)
+    w.field("updated_at", json_stamp(s.updated_at))
+    w.field("value", s.value)
+    w.end_object()
+}
+
+priv fn write_meta(mut w: std.json.Writer, c: red.Context, judge: i64, style: str, sort_order: str, show: str, combine: bool, assign: bool) {
+    w.field_str("style", style)
+    w.field_str("sort", sort_order)
+    w.field_str("show", show)
+    w.field_bool("combine_open_and_closed", combine)
+    w.field_bool("assign_judges_enabled", assign)
+    w.field_str("qrcode_path", "/scores/$judge/heatlist/qrcode?style=$style")
+    w.field_str("heatlist_url", "http://${c.host}/scores/$judge/heatlist?sort=$sort_order&style=$style")
+    w.key("paths")
+    w.begin_object()
+    w.field_str("feedbacks", "/feedbacks")
+    w.field_str("post_score", "/scores/$judge/post")
+    w.field_str("post_feedback", "/scores/$judge/post-feedback")
+    w.field_str("update_rank", "/scores/$judge/post")
+    w.field_str("start_heat", "/event/start_heat")
+    w.field_str("sort_scores", "/scores/$judge/sort")
+    w.field_str("judge_person", "/people/$judge")
+    w.field_str("judge_toggle_present", "/people/$judge/toggle_present")
+    w.field_str("show_assignments", "/people/$judge/show_assignments")
+    w.field_str("root", "/")
+    w.field_str("judge_heatlist", "/scores/$judge/heatlist")
+    w.end_object()
+}

@@ -189,7 +189,7 @@ priv fn grow<T: std.Clone>(mut v: Vec<T>, id: i64, empty: T) {
 }
 
 /// `flush_block`: assigns every heat of the pending block a ballroom, into `out` by group.
-pub fn flush_block(pending: Vec<Pending>, data: AgendaData, event: Event, groups: Vec<Vec<ListedHeat>>, mut state: RoomState, mut out: Vec<Vec<str>>) {
+pub fn flush_block(pending: Vec<Pending>, data: AgendaData, event: Event, groups: Vec<Vec<ListedHeat>>, mut state: RoomState, mut out: Vec<Vec<str>>, mut orders: Vec<Vec<u64>>) {
     if pending.len() == 0 { return }
     let n = pending[0].rooms
     let rooms = letters(n)
@@ -230,6 +230,7 @@ pub fn flush_block(pending: Vec<Pending>, data: AgendaData, event: Event, groups
 
     for k in 0..pending.len() {
         let assigned = assign_heat_with_homes(block[k], homes, rooms, state.block, pending[k].cap)
+        orders[pending[k].group] = contested_order(block[k], assigned)
         out[pending[k].group] = assigned
     }
 
@@ -369,6 +370,53 @@ priv fn imbalance_if(counts: Vec<Vec<i64>>, numbers: Vec<u64>, room: u64) -> i64
         if hi - lo > worst { worst = hi - lo }
     }
     worst
+}
+
+/// The order `assign_heat_with_homes` leaves a heat number's heats in: by ballroom, each room in the
+/// heats' order but with couples judged against one another moved up to the first of them
+/// (`group_contested_heats!`).
+priv fn contested_order(heats: Vec<RHeat>, rooms: Vec<str>) -> Vec<u64> {
+    let by_room = room_order(rooms)
+    let out: Vec<u64> = []
+    let i = 0u64
+    while i < by_room.len() {
+        let room = rooms[by_room[i]].clone()
+        let members: Vec<u64> = []
+        while i < by_room.len() && rooms[by_room[i]] == room { members.push(by_room[i]); i = i + 1 }
+        // Each heat's key and the position where its key first appears in the room.
+        let keys: Vec<(i64, str)> = []
+        let first: Vec<u64> = []
+        for p in 0..members.len() {
+            let h = heats[members[p]].clone()
+            let key = (h.dance_id, if h.contested == "" { "#$p" } else { "=${h.contested}" })
+            let seen = p
+            for q in 0..keys.len() { if keys[q] == key { seen = first[q]; break } }
+            keys.push(key)
+            first.push(seen)
+        }
+        let positions: Vec<u64> = []
+        for p in 0..members.len() { positions.push(p) }
+        positions.sort_by { a, b =>
+            let f = first[a].cmp(first[b])
+            if f != .Equal { return f }
+            a.cmp(b)
+        }
+        for p in positions { out.push(members[p]) }
+    }
+    out
+}
+
+/// Indices of `rooms` in order of their room, keeping their order within one (as Ruby sorts the
+/// rooms of a hash by name).
+pub fn room_order(rooms: Vec<str>) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for k in 0..rooms.len() { order.push(k) }
+    order.sort_by { a, b =>
+        let r = rooms[a].cmp(rooms[b])
+        if r != .Equal { return r }
+        a.cmp(b)
+    }
+    order
 }
 
 // ---- one heat number ----------------------------------------------------------------------------
