@@ -1,6 +1,6 @@
 /// showcase's agenda (`generate_agenda` in `printable.rb`): which category each heat number falls
-/// in, in what order, and when it starts. This covers events with one ballroom; assigning
-/// ballrooms is still to come.
+/// in, which ballroom each heat dances in, and when each heat number starts. Ballrooms are
+/// assigned for the settings of 1 and 2; rotating rooms (3 to 6) are still to come.
 namespace showcase
 
 priv const DAY_SECONDS: i64 = 86_400
@@ -16,6 +16,7 @@ pub struct CategoryRow {
     pub time: Option<str>,
     pub duration: Option<i64>,
     pub split: Option<str>,
+    pub ballrooms: Option<i64>,
 }
 
 @derive(sql.Row, Eq, Show)
@@ -64,7 +65,7 @@ pub struct AgendaData {
 pub fn agenda_data() -> AgendaData needs { sql.Db } fails { sql.Error } {
     AgendaData {
         categories: sql.query_as<CategoryRow>("""
-            SELECT id, name, "order" AS position, day, time, duration, split FROM categories ORDER BY id
+            SELECT id, name, "order" AS position, day, time, duration, split, ballrooms FROM categories ORDER BY id
             """, [])?,
         extensions: sql.query_as<ExtensionRow>("""
             SELECT id, category_id, part, "order" AS position, day, time, duration FROM cat_extensions ORDER BY id
@@ -91,8 +92,7 @@ pub fn agenda_data() -> AgendaData needs { sql.Db } fails { sql.Error } {
 // ---- heats grouped by number --------------------------------------------------------------------
 
 /// `@heats`: heats grouped by `number.abs`, scratched ones included, each group sorted by
-/// `[dance_id, back || 0, lead.type]`. Ruby's sort isn't stable, so heats with equal keys may be in
-/// another order there; here they stay in id order.
+/// `[dance_id, back || 0, lead.type.to_s, id]`.
 pub fn heat_groups(heats: Vec<ListedHeat>) -> Vec<Vec<ListedHeat>> {
     let groups: Vec<Vec<ListedHeat>> = []
     let i = 0u64
@@ -108,7 +108,9 @@ pub fn heat_groups(heats: Vec<ListedHeat>) -> Vec<Vec<ListedHeat>> {
             if d != .Equal { return d }
             let k = (a.back ?? 0).cmp(b.back ?? 0)
             if k != .Equal { return k }
-            (a.lead_type ?? "").cmp(b.lead_type ?? "")
+            let t = (a.lead_type ?? "").cmp(b.lead_type ?? "")
+            if t != .Equal { return t }
+            a.id.cmp(b.id)
         }
         groups.push(group)
     }
@@ -132,6 +134,7 @@ priv struct Cat {
     priv split: str,
     /// An extension's part.
     priv part: i64,
+    priv ballrooms: Option<i64>,
 }
 
 priv fn find_dance(dances: Vec<DanceRow>, id: i64) -> Option<u64> {
@@ -258,13 +261,24 @@ priv fn find_key(sections: Vec<Section>, key: str) -> Option<u64> {
 /// When each heat number starts, indexed by the number with its fraction dropped, as `@start`
 /// is: a fractional heat shows its whole-numbered neighbour's time. `None` when the event shows
 /// no times. `today` is a day count and `now` a time, for dates that need them.
-pub fn start_times(event: Event, data: AgendaData, groups: Vec<Vec<ListedHeat>>, today: i64, now: i64) -> Option<Vec<Option<i64>>> {
+/// The agenda's answers for the heat list: when each heat number starts (`.None` when the event
+/// shows no times; indexed by the number's whole part), and for each group of `heat_groups`, the
+/// ballroom each heat is shown in, in the group's order ("" for none).
+pub struct Agenda {
+    pub starts: Option<Vec<Option<i64>>>,
+    pub shown: Vec<Vec<str>>,
+    /// The ballroom the agenda put each heat in, which orders a heat number's heats for its length.
+    priv rooms: Vec<Vec<str>>,
+}
+
+pub fn agenda(event: Event, data: AgendaData, groups: Vec<Vec<ListedHeat>>, today: i64, now: i64) -> Agenda {
     // All categories and extensions, by order.
     let cats: Vec<Cat> = []
     for c in data.categories {
         cats.push(Cat {
             extension: false, id: c.id, category: c.id, name: (c.name ?? "").clone(), position: c.position ?? 0,
             day: (c.day ?? "").clone(), time: (c.time ?? "").clone(), duration: c.duration, split: (c.split ?? "").clone(), part: 0,
+            ballrooms: c.ballrooms,
         })
     }
     for e in data.extensions {
@@ -274,6 +288,7 @@ pub fn start_times(event: Event, data: AgendaData, groups: Vec<Vec<ListedHeat>>,
         cats.push(Cat {
             extension: true, id: e.id, category: e.category_id, name: "$base - Part $part", position: e.position ?? 0,
             day: (e.day ?? "").clone(), time: (e.time ?? "").clone(), duration: e.duration, split: "", part: e.part ?? 0,
+            ballrooms: .None,
         })
     }
     cats.sort_by { a, b => a.position.cmp(b.position) }
@@ -291,25 +306,14 @@ pub fn start_times(event: Event, data: AgendaData, groups: Vec<Vec<ListedHeat>>,
 
     propagate(mut cats, named)
 
-    let has_time = named.any({ i => cats[i].time.trim() != "" })
-    let date = (event.date ?? "").trim().clone()
-    if date == "" || event.heat_length is .None || !has_time { return .None }
-    let heat_length = event.heat_length ?? 0
-    let solo_length = event.solo_length ?? heat_length
-
-    let start = event_date(date, today) ?? now
-    if named.len() > 0 && cats[named[0]].day.trim() != "" {
-        // Chronic, from the real date: a weekday is the next one after today.
-        let cat_start = category_day(cats[named[0]].day, today + 1) ?? start
-        if cat_start > start && cat_start < start + 3 * DAY_SECONDS { start = cat_start }
-    }
-
     // Each heat number's category, in heat order.
     let agenda: Vec<Section> = []
     for name in names { agenda.push(Section { key: name.clone(), slots: [] }) }
     agenda.push(Section { key: "Uncategorized", slots: [] })
     let current: Option<u64> = .None
     let combine = event.heat_range_cat == .Some(1)
+    let rooms: Vec<Vec<str>> = []
+    let shown: Vec<Vec<str>> = []
     for g in 0..groups.len() {
         let first = groups[g][0].clone()
         let cat = base_category(data, cats, first)
@@ -326,9 +330,36 @@ pub fn start_times(event: Event, data: AgendaData, groups: Vec<Vec<ListedHeat>>,
             .Some(ci) => split_key(cats, agenda, ci),
             .None => "Uncategorized",
         }
-        let copies = if (first.category ?? "") == "Multi" { std.num.max(1i64, child_count(data, first.dance_id ?? 0)) } else { 1 }
+        // `cat&.ballrooms || event.ballrooms || 1`, from the category before any split.
+        let setting = match cat { .Some(ci) => cats[ci].ballrooms ?? (event.ballrooms ?? 1), .None => event.ballrooms ?? 1 }
+        let assigned = assign_rooms(setting, groups[g])
+        let children = if (first.category ?? "") == "Multi" { child_count(data, first.dance_id ?? 0) } else { 0 }
+        // generate_agenda writes each heat's room back onto it, which the page then shows; a
+        // multi-dance with children is placed as copies, one per child, so its heats keep what
+        // they had stored, or else the room (a copy's) the lookup finds.
+        let display: Vec<str> = []
+        for k in 0..groups[g].len() {
+            let stored = groups[g][k].ballroom
+            display.push(if children > 0 || assigned[k] == "" { (stored ?? assigned[k]).clone() } else { assigned[k].clone() })
+        }
+        rooms.push(assigned)
+        shown.push(display)
+        let copies = std.num.max(1i64, children)
         let at = find_key(agenda, key) ?? (agenda.len() - 1)
         for _ in 0..copies.to_u64() { agenda[at].slots.push(Slot { number: std.f64.abs(first.number), group: g }) }
+    }
+
+    let has_time = named.any({ i => cats[i].time.trim() != "" })
+    let date = (event.date ?? "").trim().clone()
+    if date == "" || event.heat_length is .None || !has_time { return Agenda { starts: .None, shown, rooms } }
+    let heat_length = event.heat_length ?? 0
+    let solo_length = event.solo_length ?? heat_length
+
+    let start = event_date(date, today) ?? now
+    if named.len() > 0 && cats[named[0]].day.trim() != "" {
+        // Chronic, from the real date: a weekday is the next one after today.
+        let cat_start = category_day(cats[named[0]].day, today + 1) ?? start
+        if cat_start > start && cat_start < start + 3 * DAY_SECONDS { start = cat_start }
     }
 
     // In heat order, a new section each time the category changes; a category's later sections
@@ -429,7 +460,7 @@ pub fn start_times(event: Event, data: AgendaData, groups: Vec<Vec<ListedHeat>>,
             if starts[index] is .None { starts[index] = .Some(start) }
             if last == .Some(slot.number) { continue }
             last = .Some(slot.number)
-            let heats = on_floor_order(groups[slot.group])
+            let heats = on_floor_order(groups[slot.group], rooms[slot.group])
             let first = heats[0].clone()
             let dance: Option<DanceRow> = match find_dance(data.dances, first.dance_id ?? 0) { .Some(di) => .Some(data.dances[di].clone()), .None => .None }
             if dance is .Some(d) && d.heat_length is .Some(n) {
@@ -443,7 +474,7 @@ pub fn start_times(event: Event, data: AgendaData, groups: Vec<Vec<ListedHeat>>,
             start = std.num.max(start, cat_start + minutes * 60)
         }
     }
-    .Some(starts)
+    Agenda { starts: .Some(starts), shown, rooms }
 }
 
 /// A day or time a category leaves blank comes from the category before it, by order: the same
@@ -498,12 +529,28 @@ priv fn cmp_f64(a: f64, b: f64) -> std.Ordering {
     if a < b { .Less } else if a > b { .Greater } else { .Equal }
 }
 
-/// `assign_rooms` for one ballroom, flattened: heats keep their order, unless every one has a
-/// ballroom stored (and they aren't all solos), when they're grouped by it.
-priv fn on_floor_order(heats: Vec<ListedHeat>) -> Vec<ListedHeat> {
+/// `assign_rooms`: each heat's ballroom, "" for none. Solos have none; when every heat has a
+/// ballroom stored, it's used; otherwise one ballroom has none, and two put heats with a student
+/// leading in B and the rest in A.
+priv fn assign_rooms(setting: i64, heats: Vec<ListedHeat>) -> Vec<str> {
+    let rooms: Vec<str> = []
     let all_solo = heats.all({ h => (h.category ?? "") == "Solo" })
-    if all_solo || !heats.all({ h => h.ballroom is .Some }) { return heats.clone() }
-    let sorted = heats.clone()
-    sorted.sort_by { a, b => (a.ballroom ?? "").cmp(b.ballroom ?? "") }
+    let all_stored = heats.all({ h => h.ballroom is .Some })
+    for h in heats {
+        rooms.push(if all_solo { "" }
+            else if all_stored { (h.ballroom ?? "").clone() }
+            else if setting == 2 { if (h.lead_type ?? "") == "Student" { "B" } else { "A" } }
+            else { "" })
+    }
+    rooms
+}
+
+/// The heats as `assign_rooms`' hash flattens them: by ballroom, and in their order within one.
+priv fn on_floor_order(heats: Vec<ListedHeat>, rooms: Vec<str>) -> Vec<ListedHeat> {
+    let order: Vec<u64> = []
+    for k in 0..heats.len() { order.push(k) }
+    order.sort_by { a, b => rooms[a].cmp(rooms[b]) }
+    let sorted: Vec<ListedHeat> = []
+    for k in order { sorted.push(heats[k].clone()) }
     sorted
 }

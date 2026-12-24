@@ -17,6 +17,9 @@ pub struct Event {
     /// Seconds a heat takes, and a solo; without a heat length there are no start times.
     pub heat_length: Option<i64>,
     pub solo_length: Option<i64>,
+    /// How heats share the floor: 1 or none, one ballroom; 2, students' heats in B and the rest
+    /// in A; 3 to 6, rooms assigned to keep dancers in one place.
+    pub ballrooms: Option<i64>,
 }
 
 /// `Event.sole`.

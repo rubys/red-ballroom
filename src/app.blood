@@ -80,11 +80,12 @@ priv fn heat_list(c: red.Context, s: Settings) -> http.Response needs { red.Cabl
     let dancers = formation_dancers()?
     // showcase's clock is local time; this one is UTC, which only matters for dates without a year.
     let now = std.sys.Clock.wall().ns / 1_000_000_000
-    let starts = start_times(event, agenda_data()?, groups, now / 86_400, now)
+    let agenda = agenda(event, agenda_data()?, groups, now / 86_400, now)
     let combine = event.heat_range_cat == .Some(1)
     let lead_first_always = event.column_order == .Some(1)
     let html_heats: Vec<http.SafeHtml> = []
-    for group in groups {
+    for g in 0..groups.len() {
+        let group = groups[g].clone()
         let first = group[0].clone()
         let key = std.f64.abs(first.number)
         let category = first.category ?? ""
@@ -92,23 +93,31 @@ priv fn heat_list(c: red.Context, s: Settings) -> http.Response needs { red.Cabl
         let label = if combine && (category == "Open" || category == "Closed") && same_category { "" } else { category.clone() }
         let combo: Option<str> = if category == "Solo" { first.combo_dance.clone() } else { .None }
         // `@start[number]`: an Array, so a fractional number reads its whole part's time.
-        let time: Option<str> = match starts {
+        let time: Option<str> = match agenda.starts {
             .Some(times) => {
                 let index = key.to_i64().to_u64()
                 .Some(if index < times.len() && times[index] is .Some(t) { format_time(t, s.locale) } else { "" })
             }
             .None => .None,
         }
-        // Rows: `sort_by { |h| [(h.ballroom || lookup).to_s, h.entry.lead.back || 0] }`, skipping
-        // scratched heats.
-        let on_floor = group.filter({ h => h.number > 0.0 })
+        // Rows: `sort_by { |h| [(h.ballroom || lookup).to_s, h.entry.lead.back || 0, h.id] }`,
+        // skipping scratched heats.
+        let on_floor: Vec<(str, ListedHeat)> = []
+        for k in 0..group.len() {
+            let h = group[k].clone()
+            if h.number > 0.0 { on_floor.push((agenda.shown[g][k].clone(), h)) }
+        }
         on_floor.sort_by { a, b =>
-            let r = (a.ballroom ?? "").cmp(b.ballroom ?? "")
+            let r = a.0.cmp(b.0)
             if r != .Equal { return r }
-            (a.back ?? 0).cmp(b.back ?? 0)
+            let k = (a.1.back ?? 0).cmp(b.1.back ?? 0)
+            if k != .Equal { return k }
+            a.1.id.cmp(b.1.id)
         }
         let rows: Vec<http.SafeHtml> = []
-        for h in on_floor {
+        for entry in on_floor {
+            let room = entry.0.clone()
+            let h = entry.1.clone()
             let solo = (h.category ?? "") == "Solo"
             let lead = (h.lead_id, display_name(h.lead_name ?? ""))
             let follow = (h.follow_id, display_name(h.follow_name ?? ""))
@@ -119,7 +128,7 @@ priv fn heat_list(c: red.Context, s: Settings) -> http.Response needs { red.Cabl
             if h.solo_id is .Some(id) {
                 for name in dancers_of(dancers, id) { names = html"$names\n    - $name" }
             }
-            rows.push(listed_row_html(h.back, solo, names, h.ballroom ?? ""))
+            rows.push(listed_row_html(h.back, solo, names, room))
         }
         html_heats.push(listed_heat_html(heat_number(key), label, first.dance ?? "", combo, time, rows))
     }

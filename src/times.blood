@@ -169,7 +169,8 @@ pub fn event_date(date: str, today: i64) -> Option<i64> {
         .None
     }
     if numeric is .Some(p) {
-        if p[0].len() == 4 { return .Some(days_from_civil(number(p[0]), number(p[1]), number(p[2])) * DAY) }
+        // Year first; Chronic doesn't take `0002` as a year, but as a month.
+        if p[0].len() == 4 && number(p[0]) >= 1000 { return .Some(days_from_civil(number(p[0]), number(p[1]), number(p[2])) * DAY) }
         let a = number(p[0])
         let b = number(p[1])
         let y = year_of(p[2]) ?? return .None
@@ -180,8 +181,8 @@ pub fn event_date(date: str, today: i64) -> Option<i64> {
         let n = number(d)
         return .Some(today * DAY + (n / 100) * 3600 + (n % 100) * 60)
     }
-    // Words: drop a leading weekday, the second day of a range ("26-27", "15 & 16", "16 and
-    // 17"), "of", and commas; then find a month, a day and maybe a year.
+    // Words: drop a leading weekday, the second day of a range ("26-27", "20/21", "15 & 16", "16
+    // and 17"), "of", and commas; then find a month, a day and maybe a year.
     let words = d.replace(",", " ").replace("&", " & ").split(" ").filter({ w => w != "" })
     let month: Option<i64> = .None
     let day: Option<i64> = .None
@@ -190,7 +191,7 @@ pub fn event_date(date: str, today: i64) -> Option<i64> {
     for w in words {
         if skip { skip = false; continue }
         if w == "&" || std.text.ascii_lower_str(w) == "and" { skip = true; continue }
-        let first = w.split("-")[0].clone()
+        let first = w.split("-")[0].split("/")[0].clone()
         if month is .None && month_of(first) is .Some(m) { month = .Some(m); continue }
         if day is .None && day_of(first) is .Some(n) { day = .Some(n); continue }
         if year is .None && day is .Some && year_of(first) is .Some(y) && first.len() == 4 { year = .Some(y); continue }
