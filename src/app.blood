@@ -1,0 +1,114 @@
+/// Routes and the actions behind them.
+namespace showcase
+
+priv const EVENT: u32 = 1
+
+priv const COUNTER: u32 = 0
+priv const START_HEAT: u32 = 1
+priv const COUNTER_ART: u32 = 2
+// http wants a number of its own for each route, even two that do the same.
+priv const PUBLIC_COUNTER: u32 = 3
+
+pub layer Showcase(s: Settings): red.Site needs { red.Cable, sql.Db, std.sys.Clock, std.sys.Fs } {
+    fn draw(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        red.route(mut b, .Get, "/public/counter", EVENT, PUBLIC_COUNTER)?
+        red.route(mut b, .Get, "/event/counter", EVENT, COUNTER)?
+        red.route(mut b, .Post, "/event/start_heat", EVENT, START_HEAT)?
+        red.route(mut b, .Get, "/event/counter_art", EVENT, COUNTER_ART)?
+    }
+
+    fn act(c: red.Context) -> http.Response fails { sql.Error, std.NotFound } {
+        match c.action {
+            .Custom(n) if n == COUNTER || n == PUBLIC_COUNTER => counter(c, s)?,
+            .Custom(n) if n == START_HEAT => start_heat(c, s)?,
+            .Custom(n) if n == COUNTER_ART => art_file(s)?,
+            _ => fail std.NotFound {},
+        }
+    }
+
+    fn error_page(title: str, text: str) -> http.SafeHtml { message_page(s, title, text) }
+}
+
+/// `GET /public/counter`. `?layout=` picks how it looks; `?names=` asks for the names.
+priv fn counter(c: red.Context, s: Settings) -> http.Response needs { red.Cable, sql.Db } fails { sql.Error, std.NotFound } {
+    let event = current_event()?
+    let layout = c.query("layout")
+    let initial = if layout != "" { layout } else if c.query("names") != "" { "stacked" } else { "number" }
+    let art = counter_art(event.id)?
+    http.Response.html(200, counter_page(s, event, art, initial, current_heat(event)?))
+}
+
+/// The `event/_heat` partial for `event`'s current heat.
+priv fn current_heat(event: Event) -> http.SafeHtml needs { sql.Db } fails { sql.Error } {
+    let updated = heats_updated()?
+    let number = event.current_heat ?? 0
+    if number <= 0 { return heat_partial(event, updated, [], "") }
+    let heats = on_floor(number)?
+    let dance = if heats.len() > 0 { "${heats[0].category ?? ""} ${heats[0].dance ?? ""}" } else { " " }
+    // `sort_by { |h| h.entry.lead.back || 0 }`, kept stable.
+    let sorted = heats.clone()
+    sorted.sort_by { a, b => (a.back ?? 0).cmp(b.back ?? 0) }
+    let couples: Vec<http.SafeHtml> = []
+    for h in sorted {
+        let lead = (h.lead_id, display_name(h.lead_name ?? ""))
+        let follow = (h.follow_id, display_name(h.follow_name ?? ""))
+        if (h.category ?? "") == "Solo" {
+            // The template writes the `&` before each dancer in a formation itself, unescaped.
+            let names = html"${std.text.join(present([lead, follow]), " & ")}"
+            if h.solo_id is .Some(solo) {
+                for name in formation_names(solo)? { names = html"$names & $name" }
+            }
+            couples.push(couple_html(h.back, names, true))
+        } else {
+            let lead_first = event.column_order == .Some(1) || (h.lead_type ?? "") == "Student"
+            let pair: Vec<(i64, str)> = if lead_first { [lead, follow] } else { [follow, lead] }
+            couples.push(couple_html(h.back, html"${std.text.join(present(pair), " & ")}", false))
+        }
+    }
+    heat_partial(event, updated, couples, dance)
+}
+
+/// The names of everyone but `Nobody`, the person with id 0 who fills an empty place.
+priv fn present(people: Vec<(i64, str)>) -> Vec<str> {
+    people.filter({ p => p.0 != 0 }).map({ p => p.1.clone() })
+}
+
+@derive(std.Json)
+priv struct HeatParam { heat: i64 }
+
+@derive(std.Json)
+priv struct HeatText { heat: str }
+
+/// `params[:heat]` cast to an integer column: from JSON as a number or a string, or from a form.
+priv fn heat_param(c: red.Context) -> Option<i64> {
+    let body = c.body()
+    if (try std.json.decode<HeatParam>(body)).ok() is .Some(p) { return .Some(p.heat) }
+    let text = match (try std.json.decode<HeatText>(body)).ok() { .Some(p) => p.heat, .None => c.field("heat") }
+    // Rails reads "12.5" as 12.
+    let whole = text.split(".")[0].trim().clone()
+    (try std.num.parse_i64(whole)).ok()
+}
+
+/// `POST /event/start_heat`: the emcee moves on to `heat`, and every counter follows.
+priv fn start_heat(c: red.Context, s: Settings) -> http.Response needs { red.Cable, sql.Db, std.sys.Clock } fails { sql.Error, std.NotFound } {
+    let event = current_event()?
+    let heat = heat_param(c)
+    // `event.save` writes only what changed, and then the time.
+    if event.current_heat != heat {
+        let value = match heat { .Some(n) => sql.int(n), .None => sql.null() }
+        let _ = sql.exec("UPDATE events SET current_heat = ?, updated_at = ? WHERE id = ?", [value, sql.text(red.db_now()), sql.int(event.id)])?
+    }
+    let now = current_event()?
+    red.broadcast("current-heat-${s.db}", red.turbo_stream("replace", "current-heat", current_heat(now)?))
+    http.Response.empty(204)
+}
+
+/// The counter background, from Active Storage's disk service.
+priv fn art_file(s: Settings) -> http.Response needs { sql.Db, std.sys.Fs } fails { sql.Error, std.NotFound } {
+    let art = counter_art(current_event()?.id)? ?? fail std.NotFound {}
+    let key: [u8] = art.key
+    if key.len() < 4 || !key.all({ b => std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b) }) { fail std.NotFound {} }
+    let path = "${s.storage}/${art.key[0..2]}/${art.key[2..4]}/${art.key}"
+    let bytes = std.sys.Fs.read(path) ?? fail std.NotFound {}
+    http.Response.bytes(200, bytes).with_header("Content-Type", art.content_type ?? "application/octet-stream")
+}

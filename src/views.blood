@@ -1,0 +1,235 @@
+/// The pages, matching the DOM of the showcase views they come from.
+namespace showcase
+
+/// `layouts/application.html.erb`, for a page without tabs.
+priv fn layout(s: Settings, main_class: str, body: http.SafeHtml) -> http.SafeHtml {
+    let head = http.SafeHtml.raw_trusted(s.head.clone())
+    html"""
+    <!DOCTYPE html>
+    <html>
+      <head>
+        $head
+      </head>
+
+      <body data-controller='turbo-streams post-console-log' data-turbo-prefetch="false" data-locale="${s.locale}">
+
+        <a rel="home" href="/">
+          <img class="absolute right-4 top-4 w-28 -z-20" src="/${s.logo}" />
+    </a>
+        <main class="$main_class print:mx-0">
+          $body
+        </main>
+      </body>
+    </html>
+    """
+}
+
+/// `event/counter.html.erb`: the heat number, big, for a screen in the ballroom.
+pub fn counter_page(s: Settings, event: Event, art: Option<Art>, initial: str, heat: http.SafeHtml) -> http.SafeHtml needs { red.Cable } {
+    let color = event.counter_color ?? ""
+    let inner = html"""
+    <div class="flex flex-col h-screen justify-center items-center"
+      data-controller="counter-layout"
+      data-counter-layout-initial-value="$initial">
+      ${red.turbo_stream_from("current-heat-${s.db}")}
+      <div class="p-2 text-center" style="color: $color; text-shadow: 4px 4px 4px black">$heat</div>
+    </div>
+    </div>
+    """
+    let backdrop = match art {
+        .Some(a) => {
+            let kind = a.content_type ?? ""
+            if kind.starts_with("video") {
+                html"""
+                <video autoplay loop muted style="position: absolute; height: 100%; width: 100%; z-index: -1; object-fit: fill">
+                  <source src="/event/counter_art" type="$kind">
+                </video>
+                <div>
+                """
+            } else {
+                html"<div style=\"background-image: url(/event/counter_art); background-size: 100% 100%\">"
+            }
+        }
+        .None => html"<div class=\"bg-gradient-to-r from-violet-500 to-fuchsia-500\">",
+    }
+    layout(s, "mx-0 overflow-hidden", html"""
+        <style>${http.SafeHtml.raw_trusted(STYLE.clone())}</style>
+
+        $backdrop
+        $inner
+        """)
+}
+
+/// `event/_heat.html.erb`: the current heat's number and, for layouts that show them, who is
+/// dancing. Live updates replace it whole.
+pub fn heat_partial(event: Event, updated: Option<i64>, couples: Vec<http.SafeHtml>, dance: str) -> http.SafeHtml {
+    let stamp = match updated { .Some(n) => "$n", .None => "" }
+    let number = match event.current_heat { .Some(n) => "$n", .None => "0" }
+    let details = if (event.current_heat ?? 0) > 0 {
+        html"""
+        <span class="counter-details" style="display:none">
+          <span class="counter-dance">$dance</span>
+          <span class="counter-couples">
+          $couples
+          </span>
+        </span>
+        """
+    } else {
+        html.empty()
+    }
+    html"""
+    <span id="current-heat" data-last-update="$stamp">
+      <span class="counter-number">$number</span>
+      $details
+    </span>
+    """
+}
+
+/// One couple on the floor; a solo lists everyone dancing instead of a back number.
+pub fn couple_html(back: Option<i64>, names: http.SafeHtml, solo: bool) -> http.SafeHtml {
+    if solo { return html"<span class=\"counter-couple\">$names</span>" }
+    let number = match back {
+        .Some(n) => html"<span class=\"counter-back\">$n</span>",
+        .None => html.empty(),
+    }
+    html"<span class=\"counter-couple\">$number $names</span>"
+}
+
+pub fn message_page(s: Settings, title: str, text: str) -> http.SafeHtml {
+    layout(s, "container mx-auto mt-28 px-5 flex", html"<div><h1 class=\"font-bold text-4xl\">$title</h1><p>$text</p></div>")
+}
+
+priv const STYLE: str = """
+html, body {
+   height: 100%;
+   overflow-y: hidden;
+}
+
+/* number layout (default): giant heat number only */
+[data-layout="number"] #current-heat {
+  font-size: 50vw;
+}
+
+/* stacked layout: number + dance + vertical names */
+[data-layout="stacked"] #current-heat {
+  font-size: 10vh;
+  line-height: 1.1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+[data-layout="stacked"] .counter-details {
+  display: flex !important;
+  flex-direction: column;
+  align-items: center;
+  margin-top: 1vh;
+}
+[data-layout="stacked"] .counter-dance {
+  font-size: 4vh;
+  font-style: italic;
+  opacity: 0.9;
+  margin-bottom: 0.5vh;
+}
+[data-layout="stacked"] .counter-couples {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+[data-layout="stacked"] .counter-couple {
+  font-size: 3.8vh;
+  line-height: 1.4;
+}
+[data-layout="stacked"] .counter-back {
+  display: inline-block;
+  min-width: 3ch;
+  text-align: right;
+  margin-right: 0.5ch;
+  opacity: 0.8;
+}
+
+/* split layout: number+dance left, names right */
+[data-layout="split"] #current-heat {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  align-items: center;
+  justify-items: center;
+  gap: 0 4vw;
+}
+[data-layout="split"] .counter-number {
+  font-size: 25vw;
+  grid-column: 1;
+  grid-row: 1;
+}
+[data-layout="split"] .counter-details {
+  display: contents !important;
+}
+[data-layout="split"] .counter-dance {
+  font-size: 3.5vh;
+  font-style: italic;
+  opacity: 0.9;
+  grid-column: 1;
+  grid-row: 2;
+}
+[data-layout="split"] .counter-couples {
+  display: flex;
+  flex-direction: column;
+  grid-column: 2;
+  grid-row: 1 / 3;
+  align-self: center;
+}
+[data-layout="split"] .counter-couple {
+  font-size: 3.5vh;
+  line-height: 1.4;
+}
+[data-layout="split"] .counter-back {
+  display: inline-block;
+  min-width: 3ch;
+  text-align: right;
+  margin-right: 0.5ch;
+  opacity: 0.8;
+}
+
+/* columns layout: number+dance top, two-column names */
+[data-layout="columns"] #current-heat {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+[data-layout="columns"] .counter-number {
+  font-size: 15vh;
+  line-height: 1.1;
+}
+[data-layout="columns"] .counter-details {
+  display: flex !important;
+  flex-direction: column;
+  align-items: center;
+  width: 100%;
+}
+[data-layout="columns"] .counter-dance {
+  font-size: 3.5vh;
+  font-style: italic;
+  opacity: 0.9;
+  margin-bottom: 1vh;
+}
+[data-layout="columns"] .counter-couples {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  width: 90%;
+}
+[data-layout="columns"] .counter-couple {
+  font-size: 3.2vh;
+  line-height: 1.4;
+  width: 50%;
+  text-align: center;
+  box-sizing: border-box;
+  padding: 0 1vw;
+}
+[data-layout="columns"] .counter-back {
+  display: inline-block;
+  min-width: 3ch;
+  text-align: right;
+  margin-right: 0.5ch;
+  opacity: 0.8;
+}
+"""

@@ -1,0 +1,115 @@
+/// The rows this slice reads from showcase's schema, which Rails owns: nothing here creates or
+/// migrates a table.
+namespace showcase
+
+/// The event: there is one row.
+@derive(sql.Row, red.Model, Eq, Show)
+@red.Model(table: "events")
+pub struct Event {
+    pub id: i64,
+    pub current_heat: Option<i64>,
+    pub column_order: Option<i64>,
+    pub counter_color: Option<str>,
+}
+
+/// `Event.sole`.
+pub fn current_event() -> Event needs { sql.Db } fails { sql.Error, std.NotFound } {
+    let events = Event.all()?
+    if events.len() != 1 { fail std.NotFound {} }
+    events[0].clone()
+}
+
+/// One couple (or solo) on the floor in a heat, with the people `Heat#entry` leads to.
+@derive(sql.Row, Eq, Show)
+pub struct OnFloor {
+    pub heat_id: i64,
+    pub category: Option<str>,
+    pub dance: Option<str>,
+    pub lead_id: i64,
+    pub lead_name: Option<str>,
+    pub lead_type: Option<str>,
+    pub back: Option<i64>,
+    pub follow_id: i64,
+    pub follow_name: Option<str>,
+    /// `Heat#solo`, a `has_one`.
+    pub solo_id: Option<i64>,
+}
+
+/// The heats numbered `number`, in id order, as `Heat.where(number:)` returns them.
+pub fn on_floor(number: i64) -> Vec<OnFloor> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<OnFloor>("""
+        SELECT heats.id AS heat_id, heats.category, dances.name AS dance,
+          leads.id AS lead_id, leads.name AS lead_name, leads.type AS lead_type, leads.back,
+          follows.id AS follow_id, follows.name AS follow_name,
+          (SELECT min(solos.id) FROM solos WHERE solos.heat_id = heats.id) AS solo_id
+        FROM heats
+        JOIN entries ON entries.id = heats.entry_id
+        JOIN people leads ON leads.id = entries.lead_id
+        JOIN people follows ON follows.id = entries.follow_id
+        LEFT JOIN dances ON dances.id = heats.dance_id
+        WHERE heats.number = ?
+        ORDER BY heats.id
+        """, [sql.int(number)])?
+}
+
+@derive(sql.Row)
+priv struct Name { name: Option<str> }
+
+/// The names of the people in a solo's formation who dance, rather than only get credit.
+pub fn formation_names(solo: i64) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<Name>("""
+        SELECT people.name FROM formations JOIN people ON people.id = formations.person_id
+        WHERE formations.solo_id = ? AND formations.on_floor ORDER BY formations.id
+        """, [sql.int(solo)])?
+    rows.map { r => display_name(r.name ?? "") }
+}
+
+@derive(sql.Row)
+priv struct Stamp { stamp: Option<i64> }
+
+/// `Heat.maximum(:updated_at)&.to_i`: when any heat last changed, in seconds since 1970.
+pub fn heats_updated() -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    sql.query_one<Stamp>("SELECT CAST(strftime('%s', max(updated_at)) AS INTEGER) AS stamp FROM heats", [])?.stamp
+}
+
+/// The event's counter background, if one is attached.
+@derive(sql.Row, Eq, Show)
+pub struct Art {
+    pub content_type: Option<str>,
+    pub key: str,
+}
+
+pub fn counter_art(event: i64) -> Option<Art> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<Art>("""
+        SELECT blobs.content_type, blobs.key FROM active_storage_attachments a
+        JOIN active_storage_blobs blobs ON blobs.id = a.blob_id
+        WHERE a.record_type = 'Event' AND a.record_id = ? AND a.name = 'counter_art'
+        ORDER BY a.id LIMIT 1
+        """, [sql.int(event)])?
+}
+
+/// `Person#display_name`: `name.split(/,\s*/).rotate.join(' ')`, so "Last, First" is "First Last".
+pub fn display_name(name: str) -> str {
+    let parts: Vec<str> = []
+    let first = true
+    for part in name.split(",") {
+        parts.push(if first { part.clone() } else { part.trim_start().clone() })
+        first = false
+    }
+    // Ruby's split drops empty strings at the end.
+    while parts.len() > 0 && parts[parts.len() - 1].is_empty() { let _ = parts.pop() ?? break }
+    if parts.len() < 2 { return std.text.join(parts, " ") }
+    let rotated: Vec<str> = []
+    for i in 1..parts.len() { rotated.push(parts[i].clone()) }
+    rotated.push(parts[0].clone())
+    std.text.join(rotated, " ")
+}
+
+test "display names put the first name first" {
+    assert display_name("Caine, Ryan") == "Ryan Caine"
+    assert display_name("Smith,Jo") == "Jo Smith"
+    assert display_name("Cher") == "Cher"
+    assert display_name("Last, ") == "Last"
+    assert display_name("a, b, c") == "b c a"
+    assert display_name("") == ""
+}

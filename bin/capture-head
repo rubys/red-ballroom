@@ -1,0 +1,24 @@
+#!/usr/bin/env ruby
+# Writes the <head> of a showcase page, as Rails renders it, for this app to serve: its
+# stylesheets and import map name assets by digest, so they must come from the same build.
+#
+#   bin/capture-head DATABASE [OUT]    (OUT defaults to head.html)
+#
+# Precompile showcase's assets first (RAILS_ENV=production bin/rails assets:precompile) and serve
+# its public/assets from this app's public/assets. SHOWCASE names the checkout (~/git/showcase).
+showcase = ENV.fetch('SHOWCASE', File.expand_path('~/git/showcase'))
+database, out = ARGV
+abort 'usage: bin/capture-head DATABASE [OUT]' unless database
+out = File.expand_path(out || 'head.html')
+ENV['RAILS_DB_VOLUME'] = File.dirname(File.expand_path(database))
+ENV['RAILS_APP_DB'] = File.basename(database, '.sqlite3')
+Dir.chdir(showcase)
+require File.expand_path('config/environment', showcase)
+_code, _headers, body = Rails.application.routes.call('PATH_INFO' => '/public/counter', 'REQUEST_METHOD' => 'GET', 'QUERY_STRING' => '')
+html = +''
+body.each { |part| html << part }
+head = html[%r{<head>(.*)</head>}m, 1] or abort 'no <head> in the page'
+# The form token belongs to a Rails session; this app checks Sec-Fetch-Site instead.
+head = head.gsub(/^\s*<meta name="csrf-(param|token)"[^>]*>\n/, '')
+File.write(out, head.strip + "\n")
+puts "wrote #{out}"

@@ -1,0 +1,159 @@
+#!/usr/bin/env ruby
+# Compares the counter page as Rails and as this app draw it, for many current heats in each of
+# many event databases.
+#
+#   bin/compare [--heats N] [--out DIR] DATABASE...
+#
+# Each database is copied first; the originals are only read. For each copy, showcase's Rails app
+# renders the pages in-process (bin/rails-pages), then this app is started on the same copy, told
+# to start each heat with POST /event/start_heat, and asked for the same pages. The bodies are
+# compared after normalizing whitespace, the counter-art URLs (Active Storage signs its own), and
+# the order of couples with the same back number (Rails sorts them with Ruby's unstable sort_by).
+# The locale Rails chose is passed on as RAILS_LOCALE, as Navigator does in production. Databases
+# Rails can't render (old schemas) are counted separately.
+#
+# SHOWCASE names the showcase checkout (~/git/showcase); BLOOD_SHOWCASE this app's binary.
+require 'json'
+require 'net/http'
+require 'fileutils'
+require 'optparse'
+require 'socket'
+require 'tmpdir'
+
+here = File.expand_path('..', __dir__)
+showcase = ENV.fetch('SHOWCASE', File.expand_path('~/git/showcase'))
+binary = ENV.fetch('BLOOD_SHOWCASE', File.join(here, 'bin', 'showcase'))
+heat_count = 8
+out = File.join(Dir.tmpdir, 'showcase-compare')
+OptionParser.new do |o|
+  o.on('--heats N', Integer) { |n| heat_count = n }
+  o.on('--out DIR') { |d| out = d }
+end.parse!
+abort "usage: bin/compare [--heats N] [--out DIR] DATABASE..." if ARGV.empty?
+abort "build it first: blood build --dev showcase.main -o #{binary}" unless File.executable?(binary)
+FileUtils.mkdir_p(out)
+work = File.join(out, 'work')
+FileUtils.mkdir_p(work)
+
+def sql(db, query)
+  IO.popen(['sqlite3', db, query], &:read).split("\n")
+end
+
+# Heats worth looking at: the first and last, a sample, solos, formations, the event's own, and
+# some that show no one.
+def heats_for(db, count)
+  numbers = sql(db, "SELECT DISTINCT CAST(number AS INTEGER) FROM heats WHERE number >= 1 AND number = CAST(number AS INTEGER) ORDER BY 1").map(&:to_i)
+  return %w[none 0 1] if numbers.empty?
+  rng = Random.new(File.basename(db).sum)
+  solos = sql(db, "SELECT DISTINCT CAST(number AS INTEGER) FROM heats WHERE category = 'Solo' AND number >= 1 AND number = CAST(number AS INTEGER)").map(&:to_i)
+  formations = sql(db, "SELECT DISTINCT CAST(heats.number AS INTEGER) FROM heats JOIN solos ON solos.heat_id = heats.id JOIN formations ON formations.solo_id = solos.id WHERE formations.on_floor AND heats.number >= 1 AND heats.number = CAST(heats.number AS INTEGER)").map(&:to_i)
+  current = sql(db, "SELECT current_heat FROM events").first.to_i
+  picks = [numbers.first, numbers.last, current] + numbers.sample(count, random: rng) +
+    solos.sample(2, random: rng) + formations.sample(2, random: rng)
+  (picks.compact.uniq.map(&:to_s) + ['none', '0', (numbers.last + 1).to_s]).uniq
+end
+
+def free_port
+  s = TCPServer.new('127.0.0.1', 0)
+  s.addr[1].tap { s.close }
+end
+
+def normalize(html, check_order: false)
+  body = html[%r{<body.*</body>}m] or return [html, 'no <body>']
+  # A file name may hold parentheses, so the URL runs to the declaration after it.
+  body = body.gsub(/url\(.*?\); background-size/, 'url(ART); background-size').gsub(/<source src="[^"]*"/, '<source src="ART"')
+  body = body.gsub('&#x27;', '&#39;').gsub(/\s+/, ' ').gsub(/\s*(<|>)\s*/, '\1')
+  problem = nil
+  couple = %r{<span class="counter-couple">(?:<span class="counter-back">(\d+)</span>)?([^<]*)</span>}
+  body = body.sub(%r{<span class="counter-couples">((?:#{couple})*)</span>}) do
+    blocks = $1.scan(couple).map { |back, names| [back.to_i, back, names] }
+    backs = blocks.map(&:first).select(&:positive?)
+    problem = 'couples out of back-number order' if check_order && backs != backs.sort
+    sorted = blocks.sort_by { |n, _, names| [n, names] }
+    inner = sorted.map { |_, back, names| %(<span class="counter-couple">#{back ? %(<span class="counter-back">#{back}</span>) : ''}#{names}</span>) }.join
+    %(<span class="counter-couples">#{inner}</span>)
+  end
+  [body, problem]
+end
+
+def get(port, path)
+  Net::HTTP.get_response(URI("http://127.0.0.1:#{port}#{path}"))
+end
+
+totals = Hash.new(0)
+started = Time.now
+ARGV.each_with_index do |original, index|
+  name = File.basename(original, '.sqlite3')
+  db = File.join(work, "#{name}.sqlite3")
+  FileUtils.cp(original, db)
+  FileUtils.rm_f(["#{db}-wal", "#{db}-shm"])
+  heats = heats_for(db, heat_count)
+
+  rails_json = File.join(work, "#{name}.rails.json")
+  ok = system(File.join(__dir__, 'rails-pages'), showcase, db, rails_json, *heats,
+    chdir: showcase, out: File::NULL, err: File.join(work, "#{name}.rails.log"))
+  unless ok && File.exist?(rails_json)
+    totals['rails failed'] += 1
+    puts "#{name}: Rails failed (#{File.join(work, "#{name}.rails.log")})"
+    next
+  end
+  rails = JSON.parse(File.read(rails_json))
+
+  # Navigator gives each event its locale in RAILS_LOCALE; Rails in development looks it up.
+  first = rails.values.first.values.first['html']
+  locale = first[/data-locale="([^"]+)"/, 1].to_s.tr('-', '_')
+
+  port = free_port
+  dir = Dir.mktmpdir('showcase-run')
+  pid = spawn({ 'DATABASE' => db, 'PORT' => port.to_s, 'RAILS_APP_DB' => name, 'SHOWCASE_HEAD' => '/nonexistent', 'RAILS_LOCALE' => locale },
+    binary, chdir: dir, out: File::NULL, err: File.join(work, "#{name}.blood.log"))
+  50.times { break if (TCPSocket.new('127.0.0.1', port).close rescue nil) || false; sleep 0.05 }
+
+  failures = []
+  begin
+    heats.each do |heat|
+      body = heat == 'none' ? '{}' : JSON.generate(heat: heat)
+      res = Net::HTTP.post(URI("http://127.0.0.1:#{port}/event/start_heat"), body,
+        'Content-Type' => 'application/json', 'Sec-Fetch-Site' => 'same-origin')
+      failures << [heat, 'start_heat', "status #{res.code}"] unless res.code == '204'
+      rails[heat].each do |path, page|
+        totals['pages'] += 1
+        blood = get(port, path)
+        if blood.code.to_i != page['status']
+          failures << [heat, path, "status #{blood.code} vs Rails #{page['status']}"]
+          next
+        end
+        mine, problem = normalize(blood.body.force_encoding('utf-8'), check_order: true)
+        theirs, = normalize(page['html'])
+        failures << [heat, path, problem] if problem
+        next if mine == theirs
+        stem = File.join(out, "#{name}-#{heat}-#{path.tr('/?=', '__-')}")
+        File.write("#{stem}.blood.html", mine.gsub('><', ">\n<"))
+        File.write("#{stem}.rails.html", theirs.gsub('><', ">\n<"))
+        failures << [heat, path, "differs: diff #{stem}.rails.html #{stem}.blood.html"]
+      end
+    end
+  rescue => e
+    failures << ['-', '-', "#{e.class}: #{e.message}"]
+  ensure
+    Process.kill('TERM', pid) rescue nil
+    Process.wait(pid) rescue nil
+    FileUtils.rm_rf(dir)
+  end
+
+  totals['databases'] += 1
+  if failures.empty?
+    totals['matched'] += 1
+    FileUtils.rm_f([db, rails_json, "#{db}-wal", "#{db}-shm"])
+  else
+    totals['mismatched'] += 1
+    puts "#{name}: #{failures.length} problem(s)"
+    failures.first(3).each { |heat, path, what| puts "  heat #{heat} #{path}: #{what}" }
+  end
+  if (index + 1) % 25 == 0
+    puts "-- #{index + 1}/#{ARGV.length} databases, #{totals['pages']} pages, #{(Time.now - started).round}s"
+  end
+end
+puts "databases: #{totals['databases']}, matched: #{totals['matched']}, mismatched: #{totals['mismatched']}, " \
+  "Rails failed: #{totals['rails failed']}, pages compared: #{totals['pages']}, #{(Time.now - started).round}s"
+exit(totals['mismatched'].zero? && totals['rails failed'].zero? ? 0 : 1)

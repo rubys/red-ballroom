@@ -1,0 +1,37 @@
+#!/usr/bin/env ruby
+# Renders counter pages in showcase's Rails app, in-process, for a list of current heats.
+#
+#   rails-pages SHOWCASE_DIR DATABASE OUT.json HEAT...
+#
+# DATABASE is changed: each heat becomes the event's current heat in turn. A heat of "none"
+# leaves it empty. OUT.json maps each heat to the pages rendered for it.
+# (No `require` before Rails boots: it would load gems ahead of showcase's Gemfile.)
+
+showcase, database, out, *heats = ARGV
+ENV['RAILS_DB_VOLUME'] = File.dirname(File.expand_path(database))
+ENV['RAILS_APP_DB'] = File.basename(database, '.sqlite3')
+ENV['RAILS_STORAGE'] ||= File.join(showcase, 'storage')
+Dir.chdir(showcase)
+require File.expand_path('config/environment', showcase)
+ActiveRecord::Base.logger = nil
+
+def page(path)
+  path_info, query = path.split('?', 2)
+  code, _headers, body = Rails.application.routes.call(
+    'PATH_INFO' => path_info, 'REQUEST_METHOD' => 'GET', 'QUERY_STRING' => query || ''
+  )
+  html = +''
+  body.each { |part| html << part }
+  body.close if body.respond_to?(:close)
+  { 'status' => code, 'html' => html.force_encoding('utf-8') }
+end
+
+pages = {}
+heats.each do |heat|
+  Event.current.update_columns(current_heat: heat == 'none' ? nil : Integer(heat))
+  pages[heat] = {
+    '/public/counter' => page('/public/counter'),
+    '/public/counter?names=1' => page('/public/counter?names=1'),
+  }
+end
+File.write(out, JSON.generate(pages))
