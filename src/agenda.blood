@@ -1,6 +1,6 @@
 /// showcase's agenda (`generate_agenda` in `printable.rb`): which category each heat number falls
-/// in, which ballroom each heat dances in, and when each heat number starts. Ballrooms are
-/// assigned for the settings of 1 and 2; rotating rooms (3 to 6) are still to come.
+/// in, which ballroom each heat dances in, and when each heat number starts. Rotating ballrooms
+/// (settings 3 to 6) are in ballrooms.blood.
 namespace showcase
 
 priv const DAY_SECONDS: i64 = 86_400
@@ -17,6 +17,7 @@ pub struct CategoryRow {
     pub duration: Option<i64>,
     pub split: Option<str>,
     pub ballrooms: Option<i64>,
+    pub max_heat_size: Option<i64>,
 }
 
 @derive(sql.Row, Eq, Show)
@@ -60,12 +61,14 @@ pub struct AgendaData {
     pub dances: Vec<DanceRow>,
     priv children: Vec<ChildCount>,
     priv formations: Vec<FormationStudent>,
+    /// For rotating ballrooms.
+    priv rooms: RoomData,
 }
 
 pub fn agenda_data() -> AgendaData needs { sql.Db } fails { sql.Error } {
     AgendaData {
         categories: sql.query_as<CategoryRow>("""
-            SELECT id, name, "order" AS position, day, time, duration, split, ballrooms FROM categories ORDER BY id
+            SELECT id, name, "order" AS position, day, time, duration, split, ballrooms, max_heat_size FROM categories ORDER BY id
             """, [])?,
         extensions: sql.query_as<ExtensionRow>("""
             SELECT id, category_id, part, "order" AS position, day, time, duration FROM cat_extensions ORDER BY id
@@ -86,6 +89,7 @@ pub fn agenda_data() -> AgendaData needs { sql.Db } fails { sql.Error } {
             JOIN people ON people.id = formations.person_id
             GROUP BY heats.id ORDER BY heats.entry_id, heats.id
             """, [])?,
+        rooms: room_data()?,
     }
 }
 
@@ -135,6 +139,7 @@ priv struct Cat {
     /// An extension's part.
     priv part: i64,
     priv ballrooms: Option<i64>,
+    priv max_heat_size: Option<i64>,
 }
 
 priv fn find_dance(dances: Vec<DanceRow>, id: i64) -> Option<u64> {
@@ -278,7 +283,7 @@ pub fn agenda(event: Event, data: AgendaData, groups: Vec<Vec<ListedHeat>>, toda
         cats.push(Cat {
             extension: false, id: c.id, category: c.id, name: (c.name ?? "").clone(), position: c.position ?? 0,
             day: (c.day ?? "").clone(), time: (c.time ?? "").clone(), duration: c.duration, split: (c.split ?? "").clone(), part: 0,
-            ballrooms: c.ballrooms,
+            ballrooms: c.ballrooms, max_heat_size: c.max_heat_size,
         })
     }
     for e in data.extensions {
@@ -288,7 +293,7 @@ pub fn agenda(event: Event, data: AgendaData, groups: Vec<Vec<ListedHeat>>, toda
         cats.push(Cat {
             extension: true, id: e.id, category: e.category_id, name: "$base - Part $part", position: e.position ?? 0,
             day: (e.day ?? "").clone(), time: (e.time ?? "").clone(), duration: e.duration, split: "", part: e.part ?? 0,
-            ballrooms: .None,
+            ballrooms: .None, max_heat_size: .None,
         })
     }
     cats.sort_by { a, b => a.position.cmp(b.position) }
@@ -313,7 +318,13 @@ pub fn agenda(event: Event, data: AgendaData, groups: Vec<Vec<ListedHeat>>, toda
     let current: Option<u64> = .None
     let combine = event.heat_range_cat == .Some(1)
     let rooms: Vec<Vec<str>> = []
-    let shown: Vec<Vec<str>> = []
+    let multi_children: Vec<i64> = []
+    let pending: Vec<Pending> = []
+    // A rotating heat number joins its category when its block is assigned, so a split counts
+    // only the heat numbers before the block.
+    let waiting: Vec<(str, Slot)> = []
+    let last_order: Option<i64> = .None
+    let state = room_state()
     for g in 0..groups.len() {
         let first = groups[g][0].clone()
         let cat = base_category(data, cats, first)
@@ -332,21 +343,54 @@ pub fn agenda(event: Event, data: AgendaData, groups: Vec<Vec<ListedHeat>>, toda
         }
         // `cat&.ballrooms || event.ballrooms || 1`, from the category before any split.
         let setting = match cat { .Some(ci) => cats[ci].ballrooms ?? (event.ballrooms ?? 1), .None => event.ballrooms ?? 1 }
-        let assigned = assign_rooms(setting, groups[g])
         let children = if (first.category ?? "") == "Multi" { child_count(data, first.dance_id ?? 0) } else { 0 }
-        // generate_agenda writes each heat's room back onto it, which the page then shows; a
-        // multi-dance with children is placed as copies, one per child, so its heats keep what
-        // they had stored, or else the room (a copy's) the lookup finds.
+        let copies = std.num.max(1i64, children)
+        multi_children.push(children)
+        let rotating = if setting == 3 || setting == 4 { 2i64 } else if setting == 5 { 3 } else if setting == 6 { 4 } else { 0 }
+        if rotating > 0 {
+            // A block ends where the dance order goes down: a new pass through the dances.
+            let position: Option<i64> = match find_dance(data.dances, first.dance_id ?? 0) { .Some(di) => data.dances[di].position, .None => .None }
+            if pending.len() > 0 && last_order is .Some(was) && position is .Some(now) && now < was {
+                flush_block(pending, data, event, groups, mut state, mut rooms)
+                pending = []
+                file(mut agenda, waiting)
+                waiting = []
+            }
+            last_order = position
+            let most = match cat { .Some(ci) => cats[ci].max_heat_size ?? (event.max_heat_size ?? 0), .None => event.max_heat_size ?? 0 }
+            let cap: Option<i64> = if most > 0 { .Some((most + rotating - 1) / rotating) } else { .None }
+            rooms.push([])
+            for _ in 0..copies.to_u64() { pending.push(Pending { group: g, rooms: rotating, cap }) }
+        } else {
+            if pending.len() > 0 {
+                flush_block(pending, data, event, groups, mut state, mut rooms)
+                pending = []
+                file(mut agenda, waiting)
+                waiting = []
+                last_order = .None
+            }
+            rooms.push(assign_rooms(setting, groups[g]))
+        }
+        for _ in 0..copies.to_u64() {
+            let slot = Slot { number: std.f64.abs(first.number), group: g }
+            if rotating > 0 { waiting.push((key.clone(), slot)) } else { file(mut agenda, [(key.clone(), slot)]) }
+        }
+    }
+    if pending.len() > 0 { flush_block(pending, data, event, groups, mut state, mut rooms) }
+    file(mut agenda, waiting)
+
+    // generate_agenda writes each heat's room back onto it, which the page then shows; a
+    // multi-dance with children is placed as copies, one per child, so its heats keep what they
+    // had stored, or else the room (a copy's) the lookup finds.
+    let shown: Vec<Vec<str>> = []
+    for g in 0..groups.len() {
         let display: Vec<str> = []
         for k in 0..groups[g].len() {
+            let assigned = rooms[g][k].clone()
             let stored = groups[g][k].ballroom
-            display.push(if children > 0 || assigned[k] == "" { (stored ?? assigned[k]).clone() } else { assigned[k].clone() })
+            display.push(if multi_children[g] > 0 || assigned == "" { (stored ?? assigned).clone() } else { assigned })
         }
-        rooms.push(assigned)
         shown.push(display)
-        let copies = std.num.max(1i64, children)
-        let at = find_key(agenda, key) ?? (agenda.len() - 1)
-        for _ in 0..copies.to_u64() { agenda[at].slots.push(Slot { number: std.f64.abs(first.number), group: g }) }
     }
 
     let has_time = named.any({ i => cats[i].time.trim() != "" })
@@ -523,6 +567,14 @@ priv fn split_key(cats: Vec<Cat>, agenda: Vec<Section>, ci: u64) -> str {
         if count < max { return e.name.clone() }
     }
     cat.name
+}
+
+/// Adds heat numbers to their categories' sections (or to "Uncategorized", the last).
+priv fn file(mut agenda: Vec<Section>, slots: Vec<(str, Slot)>) {
+    for s in slots {
+        let at = find_key(agenda, s.0) ?? (agenda.len() - 1)
+        agenda[at].slots.push(s.1)
+    }
 }
 
 priv fn cmp_f64(a: f64, b: f64) -> std.Ordering {

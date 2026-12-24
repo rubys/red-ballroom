@@ -31,25 +31,37 @@ Phase 1, the current heat, is done:
 
 It reads seven of showcase's tables and writes one column, `events.current_heat`. Of 743 local
 copies of showcase's event databases, Rails can render 638. The counter matches Rails in all of
-them, apart from the differences `bin/compare` ignores (see below): 14,432 pages, about twenty
+them: 14,432 pages, about twenty
 heats in each database, with and without names. The other 105 have schemas too old for today's
 Rails. It also runs in a browser with showcase's own stylesheets and Stimulus
 controllers. A heat started in Red Ballroom shows up on open counters, and so does a broadcast from
 Rails.
 
-Next is phase 2, the public heat list (`/public/heats`). It needs a port of showcase's
-`generate_agenda`, in three steps:
+Phase 2, the public heat list, is done too:
 
-1. Heats grouped into agenda categories: extensions, splits, combined open and closed categories,
-   multi-dance children, solos and formations.
-2. Start times, shown by 390 of the 558 events that have heats. showcase parses free-text days and
-   times with the Chronic gem. The databases hold 23 forms of time (`19:30`, `7pm`, `7:30 p.m.`, a
-   bare `7`, which means 07:00), and day names or ISO dates. A free-text event date matters in 66
-   events, where categories name a weekday.
-3. Ballroom assignment, for the 65 events with two or more ballrooms.
+| Route | In showcase |
+|---|---|
+| `GET /public/heats` | `heats#mobile`: every heat with who dances in it and in which ballroom, its start time, and a search box |
 
-`bin/survey` counts these; run it on the databases to see where they're used. After phase 2, maybe
-the judges' scoring data, which the scoring pages fetch as JSON.
+It ports showcase's `generate_agenda`:
+- heats grouped into agenda categories, with extensions, splits, combined open and closed
+  categories, multi-dance children, solos and formations;
+- start times, with the free-text days, times and dates showcase reads with the Chronic gem
+  (`bin/time-oracle` checks all 470 category times and 410 event dates in the databases against
+  showcase);
+- ballroom assignment: one ballroom, two (students' heats in B), and rotating ballrooms, where each
+  dancer gets a home room per block of heats and couples judged against one another stay together.
+
+Of the 558 events with scheduled heats, Rails can render 470, and the heat list matches it exactly
+in all of them (single, two and rotating ballrooms: 420, 11 and 39 events).
+
+Ballroom assignment sorts people by weight and partners by how often they dance together, and ties
+are common. Ruby's `sort_by` keeps tied elements in order on Linux, where showcase runs, but not on
+macOS, where 16 of the 39 rotating-ballroom events would get other rooms. `bin/rails-pages`
+therefore makes `sort_by` stable, as production's is.
+
+`bin/survey` counts which features each database uses. After phase 2, maybe the judges' scoring
+data, which the scoring pages fetch as JSON.
 
 Not planned: admin pages, login (Navigator handles it in production), PDFs, spreadsheets and uploads.
 

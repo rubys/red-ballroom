@@ -20,6 +20,11 @@ pub struct Event {
     /// How heats share the floor: 1 or none, one ballroom; 2, students' heats in B and the rest
     /// in A; 3 to 6, rooms assigned to keep dancers in one place.
     pub ballrooms: Option<i64>,
+    /// The most couples on the floor at once, which rotating ballrooms divide between them.
+    pub max_heat_size: Option<i64>,
+    /// `G` names pro-am couples by who's a gentleman; otherwise by who leads.
+    pub pro_am: Option<str>,
+    pub track_ages: Option<bool>,
 }
 
 /// `Event.sole`.

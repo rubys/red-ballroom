@@ -1,0 +1,544 @@
+/// Rotating ballrooms (settings 3 to 6): `flush_block`, `assign_home_ballrooms` and
+/// `assign_heat_with_homes` in showcase's `printable.rb`. Heat numbers are taken in blocks, a block
+/// ending where the dance order goes down. Each person in a block gets a home ballroom, kept from the
+/// block before where it can be, and each heat number's heats are then placed by their dancers'
+/// homes, keeping couples judged against one another together and the rooms balanced.
+namespace showcase
+
+// ---- what it reads ------------------------------------------------------------------------------
+
+@derive(sql.Row, Eq, Show)
+priv struct PersonRoom {
+    id: i64,
+    kind: Option<str>,
+    /// Their studio's ballroom.
+    ballroom: Option<str>,
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct EntryClass {
+    id: i64,
+    level_id: Option<i64>,
+    level: Option<str>,
+    age: Option<str>,
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct FormationPerson { solo_id: i64, person_id: i64 }
+
+/// What rotating ballrooms read besides the heats.
+pub struct RoomData {
+    priv people: Vec<PersonRoom>,
+    priv entries: Vec<EntryClass>,
+    priv formations: Vec<FormationPerson>,
+}
+
+pub fn room_data() -> RoomData needs { sql.Db } fails { sql.Error } {
+    RoomData {
+        people: sql.query_as<PersonRoom>("""
+            SELECT people.id, people.type AS kind, studios.ballroom
+            FROM people LEFT JOIN studios ON studios.id = people.studio_id ORDER BY people.id
+            """, [])?,
+        entries: sql.query_as<EntryClass>("""
+            SELECT entries.id, entries.level_id, levels.name AS level, ages.category AS age
+            FROM entries LEFT JOIN levels ON levels.id = entries.level_id
+            LEFT JOIN ages ON ages.id = entries.age_id ORDER BY entries.id
+            """, [])?,
+        formations: sql.query_as<FormationPerson>(
+            "SELECT solo_id, person_id FROM formations ORDER BY solo_id, id", [])?,
+    }
+}
+
+priv fn person_at(people: Vec<PersonRoom>, id: i64) -> Option<u64> {
+    let lo = 0u64
+    let hi = people.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if people[mid].id < id { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < people.len() && people[lo].id == id { .Some(lo) } else { .None }
+}
+
+priv fn kind_of(data: RoomData, id: i64) -> str {
+    match person_at(data.people, id) { .Some(i) => (data.people[i].kind ?? "").clone(), .None => "" }
+}
+
+/// `person.studio&.ballroom`, "" for none.
+priv fn studio_room(data: RoomData, id: i64) -> str {
+    match person_at(data.people, id) { .Some(i) => (data.people[i].ballroom ?? "").clone(), .None => "" }
+}
+
+/// `String#present?`.
+priv fn not_blank(s: str) -> bool { s.trim() != "" }
+
+// ---- a heat, as the assignment sees it ----------------------------------------------------------
+
+priv struct RHeat {
+    priv dance_id: i64,
+    priv lead: i64,
+    priv follow: i64,
+    priv entry: i64,
+    /// The ballroom stored on the heat.
+    priv stored: Option<str>,
+    priv lead_student: bool,
+    priv follow_student: bool,
+    /// `heat.subject.studio.ballroom`.
+    priv subject_room: str,
+    /// `contested_key`: couples with the same key are judged against one another; "" for none.
+    priv contested: str,
+}
+
+/// `Entry#subject`: the student of a couple, or a formation's first student.
+priv fn subject(data: RoomData, h: ListedHeat) -> i64 {
+    let lead = h.lead_id
+    let follow = h.follow_id
+    if kind_of(data, lead) == "Professional" { return follow }
+    if lead != 0 { return lead }
+    if follow != 0 { return follow }
+    let .Some(solo) = h.solo_id else { return 0 }
+    let first: Option<i64> = .None
+    for f in data.formations {
+        if f.solo_id != solo { continue }
+        if first is .None { first = .Some(f.person_id) }
+        if kind_of(data, f.person_id) == "Student" { return f.person_id }
+    }
+    first ?? 0
+}
+
+/// `Entry#subject_lvlcat`.
+priv fn lvlcat(data: RoomData, event: Event, h: ListedHeat, subject_kind: str) -> str {
+    if subject_kind != "Student" { return "- PRO -" }
+    let level = ""
+    let age = ""
+    for e in data.entries {
+        if e.id == h.entry_id {
+            level = if e.level_id == .Some(0) { "*" } else { initials(e.level ?? "") }
+            age = (e.age ?? "").clone()
+            break
+        }
+    }
+    let follow_pro = kind_of(data, h.follow_id) == "Professional"
+    let lead_pro = kind_of(data, h.lead_id) == "Professional"
+    let who = if (event.pro_am ?? "") == "G" {
+        if follow_pro { "G" } else if lead_pro { "L" } else { "AC" }
+    } else {
+        if follow_pro { "L" } else if lead_pro { "F" } else { "AC" }
+    }
+    if event.track_ages ?? false { "$who - $level - $age" } else { "$who - $level" }
+}
+
+/// `Level#initials`: the capitals and digits of its name.
+priv fn initials(name: str) -> str {
+    let out = ""
+    for i in 0..std.text.len(name) {
+        let b = std.text.byte(name, i)
+        if (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) { std.text.push_byte(mut out, b) }
+    }
+    out
+}
+
+priv fn rheats(data: RoomData, event: Event, heats: Vec<ListedHeat>) -> Vec<RHeat> {
+    let out: Vec<RHeat> = []
+    for h in heats {
+        let who = subject(data, h)
+        let contested = if (h.category ?? "") == "Solo" { "" } else { lvlcat(data, event, h, kind_of(data, who)) }
+        out.push(RHeat {
+            dance_id: h.dance_id ?? 0, lead: h.lead_id, follow: h.follow_id, entry: h.entry_id,
+            stored: h.ballroom.clone(),
+            lead_student: kind_of(data, h.lead_id) == "Student",
+            follow_student: kind_of(data, h.follow_id) == "Student",
+            subject_room: studio_room(data, who), contested,
+        })
+    }
+    out
+}
+
+// ---- blocks -------------------------------------------------------------------------------------
+
+/// One heat number waiting in a block (a multi-dance appears once for each of its dances).
+pub struct Pending {
+    priv group: u64,
+    priv rooms: i64,
+    priv cap: Option<i64>,
+}
+
+/// What carries from one block to the next.
+pub struct RoomState {
+    /// Each person's home in the last block they danced in, by id; "" for none.
+    priv home: Vec<str>,
+    priv block: i64,
+}
+
+pub fn room_state() -> RoomState { RoomState { home: [], block: 0 } }
+
+priv fn letters(n: i64) -> Vec<str> {
+    let all = ["A", "B", "C", "D", "E", "F"]
+    let out: Vec<str> = []
+    for i in 0..n.to_u64() { out.push(all[i].clone()) }
+    out
+}
+
+priv fn letter_index(rooms: Vec<str>, room: str) -> Option<u64> {
+    for i in 0..rooms.len() { if rooms[i] == room { return .Some(i) } }
+    .None
+}
+
+/// A dense map by person id.
+priv fn grow<T: std.Clone>(mut v: Vec<T>, id: i64, empty: T) {
+    while v.len() <= id.to_u64() { v.push(empty.clone()) }
+}
+
+/// `flush_block`: assigns every heat of the pending block a ballroom, into `out` by group.
+pub fn flush_block(pending: Vec<Pending>, data: AgendaData, event: Event, groups: Vec<Vec<ListedHeat>>, mut state: RoomState, mut out: Vec<Vec<str>>) {
+    if pending.len() == 0 { return }
+    let n = pending[0].rooms
+    let rooms = letters(n)
+    let block: Vec<Vec<RHeat>> = []
+    for p in pending { block.push(rheats(data.rooms, event, groups[p.group])) }
+
+    // Each person's weight (the heat numbers they're in), in the order they first appear; the
+    // people of each heat number; and how many heats each couple dances together.
+    let weight: Vec<i64> = []
+    let order: Vec<i64> = []
+    let numbers: Vec<Vec<i64>> = []
+    let pairs: Vec<(i64, i64, i64)> = []
+    for item in block {
+        let people: Vec<i64> = []
+        for h in item {
+            for pid in [h.lead, h.follow] {
+                if pid != 0 && !people.any({ p => p == pid }) { people.push(pid) }
+            }
+            if h.lead != 0 && h.follow != 0 {
+                let a = std.num.min(h.lead, h.follow)
+                let b = std.num.max(h.lead, h.follow)
+                let found = false
+                for k in 0..pairs.len() {
+                    if pairs[k].0 == a && pairs[k].1 == b { pairs[k].2 = pairs[k].2 + 1; found = true; break }
+                }
+                if !found { pairs.push((a, b, 1)) }
+            }
+        }
+        for pid in people {
+            grow(mut weight, pid, 0)
+            if weight[pid.to_u64()] == 0 { order.push(pid) }
+            weight[pid.to_u64()] = weight[pid.to_u64()] + 1
+        }
+        numbers.push(people)
+    }
+
+    let homes = assign_homes(data.rooms, rooms, weight, order, numbers, pairs, state)
+
+    for k in 0..pending.len() {
+        let assigned = assign_heat_with_homes(block[k], homes, rooms, state.block, pending[k].cap)
+        out[pending[k].group] = assigned
+    }
+
+    for pid in order {
+        let h = homes[pid.to_u64()]
+        if h >= 0 {
+            grow(mut state.home, pid, "")
+            state.home[pid.to_u64()] = rooms[h.to_u64()].clone()
+        }
+    }
+    state.block = state.block + 1
+}
+
+/// `assign_home_ballrooms`: each person's home, as an index into `rooms` by person id (-1 for none).
+priv fn assign_homes(data: RoomData, rooms: Vec<str>, weight: Vec<i64>, order: Vec<i64>, numbers: Vec<Vec<i64>>, pairs: Vec<(i64, i64, i64)>, state: RoomState) -> Vec<i64> {
+    let n = rooms.len()
+    let homes: Vec<i64> = []
+    grow(mut homes, weight.len().to_i64(), -1)
+    let room_weight: Vec<i64> = []
+    for _ in 0..n { room_weight.push(0) }
+    let total = 0i64
+    for pid in order { total = total + weight[pid.to_u64()] }
+    let tolerance = total.to_f64() / n.to_f64() * 1.3
+
+    // Which heat numbers each person is in, and each heat number's count of people by room.
+    let member: Vec<Vec<u64>> = []
+    grow(mut member, weight.len().to_i64(), [])
+    for i in 0..numbers.len() { for pid in numbers[i] { member[pid.to_u64()].push(i) } }
+    let counts: Vec<Vec<i64>> = []
+    for _ in 0..numbers.len() {
+        let c: Vec<i64> = []
+        for _ in 0..n { c.push(0) }
+        counts.push(c)
+    }
+
+    // Pass 1: a studio's ballroom.
+    for pid in order {
+        if letter_index(rooms, studio_room(data, pid)) is .Some(r) {
+            place(mut homes, mut room_weight, mut counts, member, weight, pid, r)
+        }
+    }
+
+    // Pass 2: the home from the block before, heaviest first, while the room has room.
+    let carry: Vec<i64> = []
+    for pid in order {
+        if homes[pid.to_u64()] < 0 && pid.to_u64() < state.home.len() && state.home[pid.to_u64()] != "" { carry.push(pid) }
+    }
+    carry.sort_by { a, b => weight[b.to_u64()].cmp(weight[a.to_u64()]) }
+    for pid in carry {
+        if letter_index(rooms, state.home[pid.to_u64()]) is .Some(r) {
+            if (room_weight[r] + weight[pid.to_u64()]).to_f64() <= tolerance {
+                place(mut homes, mut room_weight, mut counts, member, weight, pid, r)
+            }
+        }
+    }
+
+    // Pass 3: everyone else, heaviest first, where their heat numbers stay most even.
+    let rest: Vec<i64> = []
+    for pid in order { if homes[pid.to_u64()] < 0 { rest.push(pid) } }
+    rest.sort_by { a, b =>
+        let w = weight[b.to_u64()].cmp(weight[a.to_u64()])
+        if w != .Equal { return w }
+        a.cmp(b)
+    }
+    for pid in rest {
+        let best: Vec<u64> = []
+        let best_score = (0i64, 0i64)
+        for r in 0..n {
+            let score = (imbalance_if(counts, member[pid.to_u64()], r), room_weight[r])
+            if best.len() == 0 || score.0 < best_score.0 || (score.0 == best_score.0 && score.1 < best_score.1) {
+                best = [r]
+                best_score = score
+            } else if score == best_score {
+                best.push(r)
+            }
+        }
+        let r = if best.len() == 1 { best[0] } else {
+            best[((pid + state.block) % best.len().to_i64()).to_u64()]
+        }
+        place(mut homes, mut room_weight, mut counts, member, weight, pid, r)
+    }
+
+    // Pass 4: partners in different rooms; the lighter one moves, unless a heat number would end
+    // up more than two people out of balance.
+    let conflicts: Vec<(i64, i64, i64)> = []
+    for p in pairs { if homes[p.0.to_u64()] != homes[p.1.to_u64()] { conflicts.push(p) } }
+    conflicts.sort_by { a, b => b.2.cmp(a.2) }
+    for p in conflicts {
+        let a = p.0
+        let b = p.1
+        if homes[a.to_u64()] < 0 || homes[b.to_u64()] < 0 || homes[a.to_u64()] == homes[b.to_u64()] { continue }
+        let (mover, stayer) = if weight[a.to_u64()] >= weight[b.to_u64()] { (b, a) } else { (a, b) }
+        let old = homes[mover.to_u64()].to_u64()
+        let new = homes[stayer.to_u64()].to_u64()
+        let worse = false
+        for i in member[mover.to_u64()] {
+            let lo = 0i64
+            let hi = 0i64
+            for r in 0..n {
+                let c = counts[i][r] + (if r == new { 1 } else if r == old { -1 } else { 0 })
+                if r == 0 || c < lo { lo = c }
+                if r == 0 || c > hi { hi = c }
+            }
+            if hi - lo > 2 { worse = true; break }
+        }
+        if !worse {
+            homes[mover.to_u64()] = new.to_i64()
+            let w = weight[mover.to_u64()]
+            room_weight[old] = room_weight[old] - w
+            room_weight[new] = room_weight[new] + w
+            for i in member[mover.to_u64()] {
+                counts[i][old] = counts[i][old] - 1
+                counts[i][new] = counts[i][new] + 1
+            }
+        }
+    }
+    homes
+}
+
+priv fn place(mut homes: Vec<i64>, mut room_weight: Vec<i64>, mut counts: Vec<Vec<i64>>, member: Vec<Vec<u64>>, weight: Vec<i64>, pid: i64, r: u64) {
+    homes[pid.to_u64()] = r.to_i64()
+    room_weight[r] = room_weight[r] + weight[pid.to_u64()]
+    for i in member[pid.to_u64()] { counts[i][r] = counts[i][r] + 1 }
+}
+
+/// The worst spread between rooms, over a person's heat numbers, were they placed in `room`.
+priv fn imbalance_if(counts: Vec<Vec<i64>>, numbers: Vec<u64>, room: u64) -> i64 {
+    let worst = 0i64
+    for i in numbers {
+        let lo = 0i64
+        let hi = 0i64
+        for r in 0..counts[i].len() {
+            let c = counts[i][r] + (if r == room { 1 } else { 0 })
+            if r == 0 || c < lo { lo = c }
+            if r == 0 || c > hi { hi = c }
+        }
+        if hi - lo > worst { worst = hi - lo }
+    }
+    worst
+}
+
+// ---- one heat number ----------------------------------------------------------------------------
+
+/// How many heats each ballroom holds so far, by name (a stored ballroom may be any name).
+priv fn held(result: Vec<(str, i64)>, room: str) -> i64 {
+    for r in result { if r.0 == room { return r.1 } }
+    0
+}
+
+priv fn add(mut result: Vec<(str, i64)>, room: str) {
+    for k in 0..result.len() {
+        if result[k].0 == room { result[k].1 = result[k].1 + 1; return }
+    }
+    result.push((room.clone(), 1))
+}
+
+priv fn under_cap(result: Vec<(str, i64)>, room: str, cap: Option<i64>) -> bool {
+    match cap { .Some(c) => held(result, room) < c, .None => true }
+}
+
+/// `assign_heat_with_homes`: each heat's ballroom, in the heats' order.
+priv fn assign_heat_with_homes(heats: Vec<RHeat>, homes: Vec<i64>, rooms: Vec<str>, block: i64, cap: Option<i64>) -> Vec<str> {
+    let n = rooms.len().to_i64()
+    let free = heats.filter({ h => !not_blank(h.stored ?? "") }).len().to_i64()
+    let balance = (free + n - 1) / n
+    let cap: Option<i64> = .Some(match cap { .Some(c) => std.num.min(c, balance), .None => balance })
+    let multi = false
+    for h in heats { if h.dance_id != heats[0].dance_id { multi = true } }
+
+    let result: Vec<(str, i64)> = []
+    let assigned: Vec<str> = []
+    for h in heats { assigned.push("") }
+    let dance_room: Vec<(i64, str)> = []
+
+    // Stored ballrooms first, so they count against the cap.
+    for k in 0..heats.len() {
+        let stored = heats[k].stored ?? ""
+        if not_blank(stored) { assigned[k] = stored.clone(); add(mut result, stored) }
+    }
+
+    // Couples judged against one another next, as whole groups.
+    if !multi { place_contested(heats, homes, rooms, mut result, cap, mut assigned) }
+
+    for k in 0..heats.len() {
+        if assigned[k] != "" { continue }
+        let h = heats[k].clone()
+        let kept: Option<str> = .None
+        if multi { for d in dance_room { if d.0 == h.dance_id { kept = .Some(d.1.clone()) } } }
+        let room = match kept {
+            .Some(r) => r,
+            .None => {
+                if not_blank(h.subject_room) && under_cap(result, h.subject_room, cap) {
+                    h.subject_room.clone()
+                } else {
+                    let lead_home = home_of(homes, rooms, h.lead)
+                    let follow_home = home_of(homes, rooms, h.follow)
+                    let preferred: Option<str> = match (lead_home, follow_home) {
+                        (.None, .None) => .None,
+                        (.Some(l), .None) => .Some(l),
+                        (.None, .Some(f)) => .Some(f),
+                        (.Some(l), .Some(f)) => .Some(if l == f { l } else { resolve_conflict(h, l, f) }),
+                    }
+                    match preferred {
+                        .Some(p) if under_cap(result, p, cap) => p,
+                        _ => least_loaded(rooms, block, h.entry, result, cap),
+                    }
+                }
+            }
+        }
+        add(mut result, room)
+        if multi { dance_room.push((h.dance_id, room.clone())) }
+        assigned[k] = room
+    }
+    assigned
+}
+
+priv fn home_of(homes: Vec<i64>, rooms: Vec<str>, pid: i64) -> Option<str> {
+    if pid <= 0 || pid.to_u64() >= homes.len() || homes[pid.to_u64()] < 0 { return .None }
+    .Some(rooms[homes[pid.to_u64()].to_u64()].clone())
+}
+
+/// `resolve_ballroom_conflict`: a student stays put over a professional; otherwise the lower id.
+priv fn resolve_conflict(h: RHeat, lead_room: str, follow_room: str) -> str {
+    if h.lead_student && !h.follow_student { return lead_room.clone() }
+    if h.follow_student && !h.lead_student { return follow_room.clone() }
+    if h.lead < h.follow { lead_room.clone() } else { follow_room.clone() }
+}
+
+/// `least_loaded_ballroom`: the emptiest room under the cap, ties rotating by entry and block.
+priv fn least_loaded(rooms: Vec<str>, block: i64, entry: i64, result: Vec<(str, i64)>, cap: Option<i64>) -> str {
+    let candidates: Vec<u64> = []
+    for r in 0..rooms.len() { candidates.push(r) }
+    if cap is .Some(c) {
+        let under = candidates.filter({ r => held(result, rooms[r]) < c })
+        if under.len() > 0 { candidates = under }
+    }
+    let min = 0i64
+    for i in 0..candidates.len() {
+        let c = held(result, rooms[candidates[i]])
+        if i == 0 || c < min { min = c }
+    }
+    let tied = candidates.filter({ r => held(result, rooms[r]) == min })
+    if tied.len() == 1 { return rooms[tied[0]].clone() }
+    let len = tied.len().to_i64()
+    rooms[tied[((entry % len + block) % len).to_u64()]].clone()
+}
+
+/// `place_contested_groups`: couples with the same contested key go to one room, the largest
+/// groups first, into the room most of their dancers call home; split only when the cap forces it.
+priv fn place_contested(heats: Vec<RHeat>, homes: Vec<i64>, rooms: Vec<str>, mut result: Vec<(str, i64)>, cap: Option<i64>, mut assigned: Vec<str>) {
+    // Groups by key, in the order keys first appear.
+    let keys: Vec<str> = []
+    let members: Vec<Vec<u64>> = []
+    for k in 0..heats.len() {
+        let key = heats[k].contested.clone()
+        if not_blank(heats[k].stored ?? "") || key == "" { continue }
+        let found = false
+        for g in 0..keys.len() { if keys[g] == key { members[g].push(k); found = true; break } }
+        if !found { keys.push(key); members.push([k]) }
+    }
+    let order: Vec<u64> = []
+    for g in 0..keys.len() { if members[g].len() >= 2 { order.push(g) } }
+    order.sort_by { a, b =>
+        let s = members[b].len().cmp(members[a].len())
+        if s != .Equal { return s }
+        keys[a].cmp(keys[b])
+    }
+
+    for g in order {
+        let votes: Vec<i64> = []
+        for _ in 0..rooms.len() { votes.push(0) }
+        for k in members[g] {
+            for pid in [heats[k].lead, heats[k].follow] {
+                if pid > 0 && pid.to_u64() < homes.len() && homes[pid.to_u64()] >= 0 {
+                    let r = homes[pid.to_u64()].to_u64()
+                    votes[r] = votes[r] + 1
+                }
+            }
+        }
+        let remaining = members[g].clone()
+        let at = 0u64
+        while at < remaining.len() {
+            let pick: Option<u64> = .None
+            for r in 0..rooms.len() {
+                if !under_cap(result, rooms[r], cap) { continue }
+                pick = match pick {
+                    .None => .Some(r),
+                    .Some(p) => {
+                        let better = votes[r] > votes[p] || (votes[r] == votes[p] && held(result, rooms[r]) < held(result, rooms[p]))
+                        if better { .Some(r) } else { .Some(p) }
+                    }
+                }
+            }
+            let room = match pick {
+                .Some(r) => r,
+                .None => {
+                    let best = 0u64
+                    for r in 1..rooms.len() { if held(result, rooms[r]) < held(result, rooms[best]) { best = r } }
+                    best
+                }
+            }
+            let left = (remaining.len() - at).to_i64()
+            let take = match cap { .Some(c) => std.num.min(c - held(result, rooms[room]), left), .None => left }
+            if take <= 0 { take = left }
+            for _ in 0..take.to_u64() {
+                assigned[remaining[at]] = rooms[room].clone()
+                add(mut result, rooms[room])
+                at = at + 1
+            }
+        }
+    }
+}
