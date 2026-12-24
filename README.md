@@ -29,17 +29,27 @@ Phase 1, the current heat, is done:
 | `GET /event/counter_art` | The counter's background, from Active Storage's disk service |
 | `/cable`, `POST /_broadcast` | The [`turbo_cable`](https://rubygems.org/gems/turbo_cable) gem's WebSocket protocol, which showcase's pages speak |
 
-It reads seven of showcase's tables and writes one column, `events.current_heat`. The counter
-matches Rails, apart from the differences `bin/compare` ignores (see below), in all 34 databases of a
-sample that Rails could still open: 666 pages. It also runs in a browser with showcase's own stylesheets and Stimulus
+It reads seven of showcase's tables and writes one column, `events.current_heat`. Of 743 local
+copies of showcase's event databases, Rails can render 638. The counter matches Rails in all of
+them, apart from the differences `bin/compare` ignores (see below): 14,432 pages, about twenty
+heats in each database, with and without names. The other 105 have schemas too old for today's
+Rails. It also runs in a browser with showcase's own stylesheets and Stimulus
 controllers. A heat started in Red Ballroom shows up on open counters, and so does a broadcast from
 Rails.
 
-Next:
+Next is phase 2, the public heat list (`/public/heats`). It needs a port of showcase's
+`generate_agenda`, in three steps:
 
-1. The public heat list (`/public/heats`), which needs a port of the agenda: start times and
-   ballroom assignments.
-2. Maybe the judges' scoring data, which the scoring pages fetch as JSON.
+1. Heats grouped into agenda categories: extensions, splits, combined open and closed categories,
+   multi-dance children, solos and formations.
+2. Start times, shown by 390 of the 558 events that have heats. showcase parses free-text days and
+   times with the Chronic gem. The databases hold 23 forms of time (`19:30`, `7pm`, `7:30 p.m.`, a
+   bare `7`, which means 07:00), and day names or ISO dates. A free-text event date matters in 66
+   events, where categories name a weekday.
+3. Ballroom assignment, for the 65 events with two or more ballrooms.
+
+`bin/survey` counts these; run it on the databases to see where they're used. After phase 2, maybe
+the judges' scoring data, which the scoring pages fetch as JSON.
 
 Not planned: admin pages, login (Navigator handles it in production), PDFs, spreadsheets and uploads.
 
@@ -85,6 +95,28 @@ bin/compare ~/git/showcase/db/*.sqlite3
 It ignores whitespace, the `<head>`, counter-art URLs (Active Storage signs its own), and the order
 of couples with the same back number: Rails sorts them with Ruby's `sort_by`, which isn't stable.
 It checks that this app keeps back numbers in order.
+
+## Speed
+
+On an M-series Mac, `wrk -t2 -c10` on `/public/counter?names=1` for the largest event (5,692 heats),
+with a release build here and Rails in production mode (Puma with 5 threads, as deployed):
+
+| | Requests/s | Median | 99th percentile | Memory |
+|---|---|---|---|---|
+| Rails | 299 | 33.3 ms | 39.9 ms | 202 MB |
+| Red Ballroom | 871 | 10.5 ms | 22.8 ms | 15 MB |
+
+That's about three times as fast, not the 14 to 20 times Blood Red's blog example shows, because
+this page's time goes to two queries that scan every heat: `heats.number` has no index, and the page
+asks for the newest `updated_at`. Each query, averaged over 1,000 runs:
+
+| | bsqlite (Blood) | C SQLite |
+|---|---|---|
+| Who's on the floor (a join filtered on `heats.number`) | 625 µs | 142 µs |
+| `max(updated_at)` over heats | 329 µs | 170 µs |
+
+An event with no heats serves 12,356 requests a second. Leaving the file in WAL mode adds only 6%.
+An index on `heats.number`, added in showcase, would help both apps.
 
 ## Sharing the database with Rails
 

@@ -1,0 +1,75 @@
+#!/usr/bin/env ruby
+# Counts which of showcase's agenda features event databases use, to size the port of
+# generate_agenda (printable.rb) that /public/heats needs. It opens each database read-only.
+#
+#   bin/survey ~/git/showcase/db/*.sqlite3
+#
+# Prints feature counts, how many events show start times, the shapes of their date, day and time
+# strings (letters become W, numbers N), and whether a free-text event date matters: it does only
+# when categories name a weekday.
+require 'sqlite3'
+
+abort 'usage: bin/survey DATABASE...' if ARGV.empty?
+counts = Hash.new(0)
+shapes = Hash.new { |h, k| h[k] = Hash.new { |hh, kk| hh[kk] = [] } }
+shape = ->(s) { s.strip.gsub(/[A-Za-z]+/) { |w| w.length > 2 ? 'W' : w.downcase }.gsub(/\d+/, 'N') }
+iso = /\A\d{4}-\d\d-\d\d\z/
+
+ARGV.each do |path|
+  name = File.basename(path, '.sqlite3')
+  db = SQLite3::Database.new(path, readonly: true)
+  columns = ->(table) { db.execute("pragma table_info(#{table})").map { |row| row[1] } }
+  pick = ->(table, *want) { have = columns[table]; want.map { |c| have.include?(c) ? %("#{c}") : 'NULL' }.join(', ') }
+  next counts['not an event database'] += 1 unless columns['heats'].any? && columns['events'].any?
+  heats = db.get_first_value('select count(*) from heats where number >= 1')
+  next counts['no scheduled heats'] += 1 if heats.zero?
+  counts['scheduled'] += 1
+
+  event = columns['events'].zip(db.execute('select * from events limit 1').first || []).to_h
+  categories = db.execute("select #{pick['categories', 'day', 'time', 'ballrooms', 'split', 'duration']} from categories")
+  extensions = columns['cat_extensions'].any? ? db.execute("select #{pick['cat_extensions', 'day', 'time', 'duration']} from cat_extensions") : []
+  scheduled = categories.map { |r| r.values_at(0, 1, 4) } + extensions
+  feature = ->(key, present) { counts[key] += 1 if present }
+  any = ->(table, where) { columns[table].any? && db.get_first_value("select count(*) from #{table} where #{where}") > 0 rescue false }
+
+  # Start times appear when the event has a date and a heat length, and some category has a time.
+  times = scheduled.map { |r| r[1].to_s.strip }.reject(&:empty?)
+  date = event['date'].to_s.strip
+  if !date.empty? && event['heat_length'] && times.any?
+    counts['start times'] += 1
+    shapes['event.date'][shape[date]] << name
+    times.each { |t| shapes['category time'][shape[t]] << name }
+    days = scheduled.map { |r| r[0].to_s.strip }.reject(&:empty?)
+    days.each { |d| shapes['category day'][shape[d]] << name }
+    kind = days.empty? ? 'no category days' : days.all? { |d| d =~ iso } ? 'ISO category days' : 'weekday category days'
+    counts["times: #{kind}, #{date =~ /\A\d{4}-\d\d-\d\d( - \d{4}-\d\d-\d\d)?\z/ ? 'ISO' : 'free-text'} event date"] += 1
+  end
+
+  rooms = [event['ballrooms'] || 1, *categories.map { |r| r[2] }.compact].max
+  counts["ballrooms: #{rooms}"] += 1
+  if rooms >= 2
+    stored = db.get_first_value("select count(*) from heats where number >= 1 and ballroom is not null and ballroom != ''")
+    counts[stored == heats ? 'ballrooms: all stored' : stored > 0 ? 'ballrooms: some stored' : 'ballrooms: none stored'] += 1
+    feature['ballrooms: judges assigned to one', any['judges', "ballroom != 'Both'"]]
+  end
+
+  feature['open and closed combined', event['heat_range_cat'] == 1]
+  feature['category extensions', extensions.any?]
+  feature['category splits', categories.any? { |r| !r[3].to_s.strip.empty? }]
+  feature['categories with durations', scheduled.any? { |r| r[2] }]
+  feature['dances with a heat length', any['dances', 'heat_length is not null']]
+  feature['multi-dances with children', (db.get_first_value("select count(*) from heats h join multis m on m.parent_id = h.dance_id where h.number >= 1 and h.category = 'Multi'") > 0 rescue false)]
+  feature['solos with a second dance', any['solos', 'combo_dance_id is not null']]
+  feature['formations', any['formations', '1']]
+rescue SQLite3::Exception => e
+  counts['unreadable'] += 1
+  warn "#{name}: #{e.message.lines.first}"
+end
+
+puts counts.sort.map { |k, v| format('%-48s %4d', k, v) }
+shapes.each do |title, by_shape|
+  puts "\n#{title} (shape, databases, example)"
+  by_shape.sort_by { |_, names| -names.uniq.size }.first(25).each do |s, names|
+    puts format('  %-30s %4d  %s', s, names.uniq.size, names.first)
+  end
+end

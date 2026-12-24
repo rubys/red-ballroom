@@ -84,6 +84,8 @@ totals = Hash.new(0)
 started = Time.now
 ARGV.each_with_index do |original, index|
   name = File.basename(original, '.sqlite3')
+  # index.sqlite3 is showcase's admin database, not an event's: this app doesn't serve it.
+  next if name == 'index'
   db = File.join(work, "#{name}.sqlite3")
   FileUtils.cp(original, db)
   FileUtils.rm_f(["#{db}-wal", "#{db}-shm"])
