@@ -275,3 +275,315 @@ test "leading integers as Ruby's to_i reads them" {
     assert leading_integer("abc") == 0
     assert time_to_s("2026-12-24 14:13:07.618273") == "2026-12-24 14:13:07 UTC"
 }
+
+// ---- scoring one heat at a time -----------------------------------------------------------------
+
+@derive(sql.Row, Eq, Show)
+priv struct ScoringEvent { assign_judges: Option<i64>, student_judge_assignments: Option<bool>, solo_scoring: Option<str> }
+
+@derive(sql.Row, Eq, Show)
+priv struct UsesCategoryScoring { use_category_scoring: Option<bool> }
+
+/// What `post` and `post_feedback` need to know about the request, found before either changes
+/// anything.
+priv enum Target {
+    /// The score to change.
+    Score { score: ScoreRow },
+    /// A response to give instead.
+    Refused { response: http.Response },
+}
+
+/// Ruby's truthiness for a parameter: present and neither `null` nor `false`.
+priv fn truthy(v: Option<std.json.Value>) -> bool {
+    match v {
+        .None => false,
+        .Some(x) => match x { .Bool { value } => value, _ => true },
+    }
+}
+
+/// `Object#blank?` for a parameter.
+priv fn blank_param(v: Option<std.json.Value>) -> bool {
+    match v {
+        .None => true,
+        .Some(x) => match x {
+            .Bool { value } => !value,
+            .Str { value } => value.trim() == "",
+            .List { items } => items.len() == 0,
+            .Object { keys, values } => keys.len() == 0,
+            _ => false,
+        },
+    }
+}
+
+/// Whether a body has a key at all, as `params.include?` asks.
+priv fn has_key(body: std.json.Value, key: str) -> bool {
+    let _ = body.get(key) ?? return false
+    true
+}
+
+/// `Score.find_or_create_by`, with `heat_id` and either `slot` or `person_id`.
+priv fn find_or_create(judge: i64, heat: i64, slot: Option<i64>, person: Option<i64>) -> ScoreRow needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let by_person = person is .Some
+    let key = if by_person { person } else { slot }
+    let column = if by_person { "person_id" } else { "slot" }
+    let condition = if key is .Some { "$column = ?" } else { "$column IS ?" }
+    let found = sql.query_as<ScoreRow>("""
+        SELECT id, heat_id, judge_id, person_id, value, good, bad, comments, slot, created_at, updated_at
+        FROM scores WHERE judge_id = ? AND heat_id = ? AND $condition ORDER BY id LIMIT 1
+        """, [sql.int(judge), sql.int(heat), opt_int(key)])?
+    if found.len() > 0 { return found[0].clone() }
+    let now = red.db_now()
+    let row = sql.returning_one<NewId>(
+        "INSERT INTO scores (judge_id, heat_id, slot, person_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
+        [sql.int(judge), sql.int(heat), opt_int(if by_person { .None } else { slot }), opt_int(person), sql.text(now.clone()), sql.text(now.clone())])?
+    ScoreRow {
+        id: row.id, heat_id: .Some(heat), judge_id: judge, person_id: person, value: .None, good: .None, bad: .None,
+        comments: .None, slot: if by_person { .None } else { slot }, created_at: .Some(now.clone()), updated_at: .Some(now),
+    }
+}
+
+priv fn opt_int(v: Option<i64>) -> sql.Val {
+    match v { .Some(n) => sql.int(n), .None => sql.null() }
+}
+
+/// The score `post` and `post_feedback` change: this heat's, or with category scoring the
+/// student's score for the heat's category.
+priv fn target(judge: i64, body: std.json.Value, event: ScoringEvent) -> (Target, Option<ListedHeat>) needs { sql.Db, std.sys.Clock } fails { sql.Error, std.NotFound } {
+    let heat_id = match member(body, "heat") { .Some(v) => ruby_to_i(v), .None => 0 }
+    let heat = heat_by_id(heat_id)? ?? fail std.NotFound {}
+    let slot: Option<i64> = match member(body, "slot") { .Some(v) => .Some(ruby_to_i(v)), .None => .None }
+    let category: Option<i64> = .None
+    if event.student_judge_assignments ?? false {
+        let data = agenda_data()?
+        let cats = all_cats(data)
+        if dance_cat(data, cats, heat) is .Some(cat) {
+            // A category extension has no `use_category_scoring`: Rails raises NoMethodError.
+            if cat.extension {
+                return (Target.Refused { response: http.Response.text(500, "") }, .Some(heat))
+            }
+            let uses = sql.query_as<UsesCategoryScoring>("SELECT use_category_scoring FROM categories WHERE id = ?", [sql.int(cat.id)])?
+            if uses.len() > 0 && (uses[0].use_category_scoring ?? false) { category = .Some(cat.id) }
+        }
+    }
+    let .Some(cat) = category else {
+        return (Target.Score { score: find_or_create(judge, heat.id, slot, .None)? }, .Some(heat))
+    }
+    let student: Option<i64> = if truthy(member(body, "student_id")) {
+        let id = ruby_to_i(member(body, "student_id") ?? std.json.Value.Null)
+        if sql.query_as<NewId>("SELECT id FROM people WHERE id = ?", [sql.int(id)])?.len() == 0 { fail std.NotFound {} }
+        .Some(id)
+    } else if (heat.lead_type ?? "") == "Student" { .Some(heat.lead_id) }
+    else if (heat.follow_type ?? "") == "Student" { .Some(heat.follow_id) }
+    else { .None }
+    let .Some(person) = student else {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("error", "No student found for category scoring")
+        w.end_object()
+        return (Target.Refused { response: json_response(422, w.finish()) }, .Some(heat))
+    }
+    (Target.Score { score: find_or_create(judge, -cat, .None, .Some(person))? }, .Some(heat))
+}
+
+priv fn json_response(status: u16, body: str) -> http.Response {
+    http.Response.text(status, body.clone()).with_content_type("application/json; charset=utf-8")
+}
+
+/// `score.as_json`.
+priv fn score_json(s: ScoreRow) -> http.Response {
+    let w = std.json.Writer.new()
+    write_score(mut w, s)
+    json_response(200, w.finish())
+}
+
+/// `score.save`: write what changed, with the time, then tell the live-scores pages if there is
+/// anything in it. Returns the score as saved.
+priv fn save(was: ScoreRow, now: ScoreRow, db: str) -> ScoreRow needs { red.Cable, sql.Db, std.sys.Clock } fails { sql.Error } {
+    let out = now.clone()
+    if now.value != was.value || now.comments != was.comments || now.good != was.good || now.bad != was.bad {
+        let stamp = red.db_now()
+        let _ = sql.exec("UPDATE scores SET value = ?, comments = ?, good = ?, bad = ?, updated_at = ? WHERE id = ?",
+            [opt_text(now.value), opt_text(now.comments), opt_text(now.good), opt_text(now.bad), sql.text(stamp.clone()), sql.int(now.id)])?
+        out.updated_at = .Some(stamp)
+    }
+    if has_data(out) { broadcast_update(db, out.updated_at ?? "") }
+    out
+}
+
+priv fn has_data(s: ScoreRow) -> bool { s.value is .Some || s.comments is .Some || s.good is .Some || s.bad is .Some }
+
+/// `keep ? score.save : score.delete`: `delete` skips the callbacks, so no broadcast.
+priv fn save_or_delete(keep: bool, was: ScoreRow, now: ScoreRow, db: str) -> ScoreRow needs { red.Cable, sql.Db, std.sys.Clock } fails { sql.Error } {
+    if keep { return save(was, now, db)? }
+    let _ = sql.exec("DELETE FROM scores WHERE id = ?", [sql.int(now.id)])?
+    now.clone()
+}
+
+priv fn scoring_event() -> ScoringEvent needs { sql.Db } fails { sql.Error, std.NotFound } {
+    let rows = sql.query_as<ScoringEvent>("SELECT assign_judges, student_judge_assignments, solo_scoring FROM events LIMIT 1", [])?
+    if rows.len() == 0 { fail std.NotFound {} }
+    rows[0].clone()
+}
+
+priv fn request_judge(c: red.Context) -> i64 needs { sql.Db } fails { sql.Error, std.NotFound } {
+    let judge = leading_integer(c.segment(0))
+    if sql.query_as<NewId>("SELECT id FROM people WHERE id = ?", [sql.int(judge)])?.len() == 0 { fail std.NotFound {} }
+    judge
+}
+
+/// `POST /scores/:judge/post`, `scores#post`: a judge's mark or comments for one heat (or, with
+/// category scoring, for the student's category), saved as it is given.
+pub fn post_score(c: red.Context, db: str) -> http.Response needs { red.Cable, sql.Db, std.sys.Clock } fails { sql.Error, std.NotFound } {
+    let judge = request_judge(c)?
+    let body: std.json.Value = std.json.decode<std.json.Value>(c.body()) ?? std.json.Value.Null
+    let event = scoring_event()?
+    sql.tx_write(|mut t: sql.Tx| -> http.Response {
+        let id: u64 = t.id()
+        provide { sql.InTx(id) } {
+            post_in(judge, body, event, db)?
+        }
+    })?
+}
+
+priv fn post_in(judge: i64, body: std.json.Value, event: ScoringEvent, db: str) -> http.Response needs { red.Cable, sql.Db, std.sys.Clock } fails { sql.Error, std.NotFound } {
+    let found = target(judge, body, event)?
+    let heat = found.1 ?? fail std.NotFound {}
+    let was = match found.0 {
+        .Refused { response } => return response,
+        .Score { score } => score,
+    }
+    let category = (was.heat_id ?? 0) < 0
+    let assigned = (event.assign_judges ?? 0) > 0
+    let score = was.clone()
+    if truthy(member(body, "comments")) {
+        let comments = as_string(member(body, "comments"))
+        score.comments = if comments == .Some("") { .None } else { comments }
+        let keep = if category { score.good is .Some || !blank_value(score.comments) || assigned }
+            else { score.good is .Some || score.bad is .Some || !blank_value(score.comments) || score.value is .Some || assigned }
+        return score_json(save_or_delete(keep, was, score, db)?)
+    }
+    if !blank_param(member(body, "score")) || !blank_value(score.comments) || assigned {
+        if category {
+            score.good = as_string(member(body, "score"))
+        } else if truthy(member(body, "name")) && (heat.category ?? "") == "Solo" && (event.solo_scoring ?? "") == "4" {
+            // Four-part solo scoring keeps each part's mark under its name, as JSON.
+            let merged = merge_part(score.value, shown(member(body, "name")), member(body, "score"))
+            let .Some(m) = merged else { return http.Response.text(500, "") }
+            score.value = .Some(m)
+        } else {
+            score.value = as_string(member(body, "score"))
+        }
+        return score_json(save(was, score, db)?)
+    }
+    // `score.destroy`, whose callback broadcasts if the score had anything in it.
+    let _ = sql.exec("DELETE FROM scores WHERE id = ?", [sql.int(score.id)])?
+    if has_data(score) { broadcast_update(db, red.db_now()) }
+    score_json(score)
+}
+
+/// `value[name] = score; value.to_json`, starting from the stored JSON object (or an empty one).
+/// None if the stored value starts like an object but isn't one.
+priv fn merge_part(stored: Option<str>, name: str, mark: Option<std.json.Value>) -> Option<str> {
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    if stored is .Some(text) && text.starts_with("{") {
+        let parsed = std.json.decode<std.json.Value>(text) ?? return .None
+        match parsed {
+            .Object { keys: k, values: v } => {
+                for i in 0..k.len() { keys.push(k[i].clone()); values.push(v[i].clone()) }
+            }
+            _ => return .None,
+        }
+    }
+    let value = mark ?? std.json.Value.Null
+    let placed = false
+    for i in 0..keys.len() { if keys[i] == name { values[i] = value.clone(); placed = true } }
+    if !placed { keys.push(name.clone()); values.push(value.clone()) }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    for i in 0..keys.len() { w.key(keys[i]); w.value(values[i]) }
+    w.end_object()
+    .Some(w.finish())
+}
+
+/// Ruby's `split(' ')`: the words between runs of whitespace.
+priv fn words(s: Option<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in (s ?? "").split_whitespace() { out.push(w.clone()) }
+    out
+}
+
+/// Toggles `mark` in one feedback list (adding keeps it sorted) and takes it out of the other.
+/// None where Ruby would fail comparing a string with something else while sorting.
+priv fn toggle(on: Option<str>, off: Option<str>, mark: Option<std.json.Value>) -> Option<(Option<str>, Option<str>)> {
+    let list = words(on)
+    let text: Option<str> = match mark { .Some(v) => match v { .Str { value } => .Some(value.clone()), _ => .None }, .None => .None }
+    let had = match text { .Some(t) => list.any({ x => x == t }), .None => false }
+    if had {
+        let t = text ?? ""
+        list = list.filter({ x => x != t })
+    } else {
+        match text {
+            .Some(t) => { list.push(t.clone()); list.sort_by { a, b => a.cmp(b) } }
+            .None => {
+                // `nil` or a number: alone it joins as its `to_s`; beside strings, `sort!` raises.
+                if list.len() > 0 { return .None }
+                list.push(shown(mark))
+            }
+        }
+    }
+    let first: Option<str> = if list.len() == 0 { .None } else { .Some(std.text.join(list, " ")) }
+    let second = off.clone()
+    if text is .Some(t) {
+        let others = words(off)
+        if others.any({ x => x == t }) {
+            let rest = others.filter({ x => x != t })
+            second = if rest.len() == 0 { .None } else { .Some(std.text.join(rest, " ")) }
+        }
+    }
+    .Some((first, second))
+}
+
+/// `POST /scores/:judge/post-feedback`, `scores#post_feedback`: toggles one piece of feedback, good
+/// or bad (taking it off the other list), or a mark (clearing it when given again).
+pub fn post_feedback(c: red.Context, db: str) -> http.Response needs { red.Cable, sql.Db, std.sys.Clock } fails { sql.Error, std.NotFound } {
+    let judge = request_judge(c)?
+    let body: std.json.Value = std.json.decode<std.json.Value>(c.body()) ?? std.json.Value.Null
+    let event = scoring_event()?
+    sql.tx_write(|mut t: sql.Tx| -> http.Response {
+        let id: u64 = t.id()
+        provide { sql.InTx(id) } {
+            feedback_in(judge, body, event, db)?
+        }
+    })?
+}
+
+priv fn feedback_in(judge: i64, body: std.json.Value, event: ScoringEvent, db: str) -> http.Response needs { red.Cable, sql.Db, std.sys.Clock } fails { sql.Error, std.NotFound } {
+    let found = target(judge, body, event)?
+    let was = match found.0 {
+        .Refused { response } => return response,
+        .Score { score } => score,
+    }
+    let score = was.clone()
+    if has_key(body, "good") {
+        let .Some(lists) = toggle(score.good, score.bad, member(body, "good")) else { return http.Response.text(500, "") }
+        score.good = lists.0
+        score.bad = lists.1
+    } else if has_key(body, "bad") {
+        let .Some(lists) = toggle(score.bad, score.good, member(body, "bad")) else { return http.Response.text(500, "") }
+        score.bad = lists.0
+        score.good = lists.1
+    } else if has_key(body, "value") {
+        let given = member(body, "value")
+        let same = match given {
+            .None => score.value is .None,
+            .Some(v) => match v { .Str { value } => score.value == .Some(value.clone()), _ => false },
+        }
+        score.value = if same { .None } else { as_string(given) }
+    } else {
+        // Rails answers with the parameters; nothing here depends on their exact form.
+        return json_response(400, "{}")
+    }
+    let keep = score.good is .Some || score.bad is .Some || !blank_value(score.comments) || score.value is .Some || (event.assign_judges ?? 0) > 0
+    score_json(save_or_delete(keep, was, score, db)?)
+}

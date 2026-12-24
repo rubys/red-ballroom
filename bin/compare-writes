@@ -1,14 +1,16 @@
 #!/usr/bin/env ruby
-# Compares score uploads (POST /scores/:judge/batch) in Rails and in this app, for many event
-# databases.
+# Compares the scoring writes in Rails and in this app, for many event databases: uploads
+# (POST /scores/:judge/batch), marks and comments (POST /scores/:judge/post) and feedback
+# (POST /scores/:judge/post-feedback).
 #
-#   bin/compare-batch [--out DIR] DATABASE...
+#   bin/compare-writes [--out DIR] DATABASE...
 #
-# Each database is copied twice. Batches are made from the database's own scores: a new score, an
-# update, a cleared score, one that changes nothing, empty strings, numbers and strings where ids
-# are expected, a missing heat, none at all, and an unknown judge. Rails posts them to one copy
-# (bin/rails-post), this app to the other; then the responses are compared as JSON and the scores
-# tables row by row, with each timestamp only as changed or not.
+# Each database is copied twice. Requests are made from the database's own heats and scores, in
+# sequences that create, change, toggle, clear and delete scores, with empty strings, numbers and
+# strings where ids are expected, slots, four-part solo marks and category scores where the event
+# uses them, missing heats and an unknown judge. Rails posts them in order to one copy
+# (bin/rails-post), this app to the other; then the responses are compared as JSON (without
+# timestamps) and the scores tables row by row, with each timestamp only as changed or not.
 #
 # SHOWCASE names the showcase checkout (~/git/showcase); BLOOD_SHOWCASE this app's binary.
 require 'json'
@@ -21,9 +23,9 @@ require 'tmpdir'
 here = File.expand_path('..', __dir__)
 showcase = ENV.fetch('SHOWCASE', File.expand_path('~/git/showcase'))
 binary = ENV.fetch('BLOOD_SHOWCASE', File.join(here, 'bin', 'showcase'))
-out = File.join(Dir.tmpdir, 'showcase-compare-batch')
+out = File.join(Dir.tmpdir, 'showcase-compare-writes')
 OptionParser.new { |o| o.on('--out DIR') { |d| out = d } }.parse!
-abort "usage: bin/compare-batch [--out DIR] DATABASE..." if ARGV.empty?
+abort "usage: bin/compare-writes [--out DIR] DATABASE..." if ARGV.empty?
 work = File.join(out, 'work')
 FileUtils.mkdir_p(work)
 
@@ -57,9 +59,78 @@ def requests_for(db)
   end
   batch << { heat: 99_999_999, score: 'G' }
   batch << { score: 'G' }
-  [["/scores/#{judge}/batch", JSON.generate(scores: batch)],
+  requests = [["/scores/#{judge}/batch", JSON.generate(scores: batch)],
    ["/scores/#{judge}/batch", JSON.generate({})],
    ['/scores/99999999/batch', JSON.generate(scores: [{ heat: heats.first, score: 'G' }])]]
+
+  post = ->(body) { requests << ["/scores/#{judge}/post", JSON.generate(body)] }
+  feedback = ->(body) { requests << ["/scores/#{judge}/post-feedback", JSON.generate(body)] }
+  others = (heats - mine.map { |r| r[0].to_i } - fresh).sample(3, random: rng)
+  if (h = others[0])
+    post[{ heat: h, score: '1' }]
+    post[{ heat: h.to_s, comments: 'Nice frame' }]
+    post[{ heat: h, score: '' }]
+    post[{ heat: h, comments: '' }]
+    post[{ heat: h, score: '' }]
+    post[{ heat: h, score: 2 }]
+    post[{ heat: h, slot: 1, score: 'F' }]
+    post[{ heat: h, slot: '2', comments: 'Late start' }]
+  end
+  if (h = others[1])
+    feedback[{ heat: h, good: 'FW' }]
+    feedback[{ heat: h, good: 'PO' }]
+    feedback[{ heat: h, bad: 'FW' }]
+    feedback[{ heat: h, good: 'FW' }]
+    feedback[{ heat: h, good: 'FW' }]
+    feedback[{ heat: h, value: '2' }]
+    feedback[{ heat: h, value: '2' }]
+    feedback[{ heat: h, bad: 'T' }]
+    feedback[{ heat: h, bad: 'T' }]
+    feedback[{ heat: h, good: 'PO' }]
+    feedback[{ heat: h, slot: 1, value: 3 }]
+  end
+  if (h = others[2])
+    feedback[{ heat: h, good: nil }]
+    feedback[{ heat: h, value: nil }]
+  end
+  mine.sample(2, random: rng).each_with_index do |(heat, s), i|
+    if i.zero?
+      post[{ heat: heat.to_i, slot: slot[s], score: '' }]
+    else
+      feedback[{ heat: heat.to_i, slot: slot[s], good: 'FW' }]
+      feedback[{ heat: heat.to_i, slot: slot[s], bad: 'FW' }]
+    end
+  end
+  event = sql(db, 'SELECT solo_scoring, student_judge_assignments FROM events LIMIT 1').first || []
+  if event[0] == '4'
+    solo = sql(db, "SELECT id FROM heats WHERE category = 'Solo' AND number >= 1 ORDER BY id").flatten.sample(random: rng)
+    if solo
+      post[{ heat: solo.to_i, name: 'Technique', score: '3' }]
+      post[{ heat: solo.to_i, name: 'Style', score: 4 }]
+      post[{ heat: solo.to_i, name: 'Technique', score: '5' }]
+    end
+  end
+  if event[1] == '1'
+    sql(db, "SELECT id FROM heats WHERE category IN ('Open', 'Closed') AND number >= 1 ORDER BY id").flatten.sample(3, random: rng).each do |h|
+      post[{ heat: h.to_i, score: 'G' }]
+      post[{ heat: h.to_i, comments: 'Category comment' }]
+      feedback[{ heat: h.to_i, good: 'FW' }]
+      post[{ heat: h.to_i, score: '' }]
+    end
+  end
+  post[{ heat: 99_999_999, score: 'G' }]
+  feedback[{ heat: heats.first }]
+  requests << ['/scores/99999999/post', JSON.generate(heat: heats.first, score: 'G')]
+  requests
+end
+
+# A response without the times, which the two apps can't share.
+def untimed(value)
+  case value
+  when Hash then value.reject { |k, _| %w[created_at updated_at].include?(k) }.transform_values { |v| untimed(v) }
+  when Array then value.map { |v| untimed(v) }
+  else value
+  end
 end
 
 # The scores table, each timestamp as whether it changed from the original.
@@ -124,8 +195,8 @@ ARGV.each do |original|
         next
       end
       next unless theirs['status'] == 200
-      a = JSON.parse(theirs['body'])
-      b = JSON.parse(res.body)
+      a = untimed(JSON.parse(theirs['body']))
+      b = untimed(JSON.parse(res.body))
       failures << "#{path} #{i}: Rails #{a.to_json[0, 300]}\n    Blood #{b.to_json[0, 300]}" unless a == b
     end
   rescue => e

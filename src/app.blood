@@ -15,6 +15,8 @@ priv const SCORES: u32 = 2
 priv const VERSION_CHECK: u32 = 0
 priv const HEATS_DATA: u32 = 1
 priv const BATCH_SCORES: u32 = 2
+priv const POST_SCORE: u32 = 3
+priv const POST_FEEDBACK: u32 = 4
 
 pub layer Showcase(s: Settings): red.Site needs { red.Cable, sql.Db, std.sys.Clock, std.sys.Fs } {
     fn draw(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -26,6 +28,8 @@ pub layer Showcase(s: Settings): red.Site needs { red.Cable, sql.Db, std.sys.Clo
         red.route(mut b, .Get, "/scores/{judge}/version/{heat}", SCORES, VERSION_CHECK)?
         red.route(mut b, .Get, "/scores/{judge}/heats/data", SCORES, HEATS_DATA)?
         red.route(mut b, .Post, "/scores/{judge}/batch", SCORES, BATCH_SCORES)?
+        red.route(mut b, .Post, "/scores/{judge}/post", SCORES, POST_SCORE)?
+        red.route(mut b, .Post, "/scores/{judge}/post-feedback", SCORES, POST_FEEDBACK)?
     }
 
     fn act(c: red.Context) -> http.Response fails { sql.Error, std.NotFound } {
@@ -34,6 +38,8 @@ pub layer Showcase(s: Settings): red.Site needs { red.Cable, sql.Db, std.sys.Clo
                 .Custom(n) if n == VERSION_CHECK => version_check(c)?,
                 .Custom(n) if n == HEATS_DATA => heats_data(c)?,
                 .Custom(n) if n == BATCH_SCORES => batch_scores(c, s.db)?,
+                .Custom(n) if n == POST_SCORE => post_score(c, s.db)?,
+                .Custom(n) if n == POST_FEEDBACK => post_feedback(c, s.db)?,
                 _ => fail std.NotFound {},
             }
         }

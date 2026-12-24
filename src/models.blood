@@ -95,6 +95,27 @@ pub struct ListedHeat {
 /// Every heat with a number, scratched ones (below zero) included, by `abs(number)` as
 /// `generate_agenda` reads them. A heat with two solos, which `has_one` doesn't expect, is listed
 /// once, with the first.
+/// One heat by id, whatever its number: `Heat.find`.
+pub fn heat_by_id(id: i64) -> Option<ListedHeat> needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<ListedHeat>("""
+        SELECT heats.id, heats.number, heats.category, heats.ballroom, heats.dance_id,
+          dances.name AS dance, dances.open_category_id, dances.closed_category_id,
+          leads.id AS lead_id, leads.name AS lead_name, leads.type AS lead_type, leads.back,
+          follows.id AS follow_id, follows.name AS follow_name,
+          solos.id AS solo_id, combo.name AS combo_dance,
+          heats.entry_id, follows.type AS follow_type, solos.category_override_id AS override_id
+        FROM heats
+        JOIN entries ON entries.id = heats.entry_id
+        JOIN people leads ON leads.id = entries.lead_id
+        JOIN people follows ON follows.id = entries.follow_id
+        LEFT JOIN dances ON dances.id = heats.dance_id
+        LEFT JOIN solos ON solos.heat_id = heats.id
+        LEFT JOIN dances combo ON combo.id = solos.combo_dance_id
+        WHERE heats.id = ? ORDER BY solos.id LIMIT 1
+        """, [sql.int(id)])?
+    if rows.len() == 0 { .None } else { .Some(rows[0].clone()) }
+}
+
 pub fn listed_heats() -> Vec<ListedHeat> needs { sql.Db } fails { sql.Error } {
     let rows = sql.query_as<ListedHeat>("""
         SELECT heats.id, heats.number, heats.category, heats.ballroom, heats.dance_id,

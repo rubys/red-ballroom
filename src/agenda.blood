@@ -297,8 +297,18 @@ priv fn all_cats(data: AgendaData) -> Vec<Cat> {
 /// the last extension this heat number has reached.
 pub fn dance_category(data: AgendaData, cats: Vec<Cat>, h: ListedHeat) -> Option<(str, Option<i64>)> {
     let .Some(ci) = base_category(data, cats, h) else { return .None }
+    let ballrooms = cats[ci].ballrooms
+    match dance_cat(data, cats, h) {
+        .Some(c) => .Some((c.name.clone(), ballrooms)),
+        .None => .None,
+    }
+}
+
+/// `Heat#dance_category` itself: the category, or the extension of it whose heats this one is in.
+pub fn dance_cat(data: AgendaData, cats: Vec<Cat>, h: ListedHeat) -> Option<Cat> {
+    let .Some(ci) = base_category(data, cats, h) else { return .None }
     let base = cats[ci].clone()
-    let named = (base.name.clone(), base.ballrooms)
+    let named = base.clone()
     if base.split.trim() == "" { return .Some(named) }
     let extensions = cats.filter({ c => c.extension && c.category == base.id })
     extensions.sort_by { a, b =>
@@ -313,7 +323,7 @@ pub fn dance_category(data: AgendaData, cats: Vec<Cat>, h: ListedHeat) -> Option
     while k > 0 {
         k = k - 1
         if extensions[k].start_heat is .Some(s) && h.number >= s.to_f64() {
-            return .Some((extensions[k].name.clone(), base.ballrooms))
+            return .Some(extensions[k].clone())
         }
     }
     .Some(named)
