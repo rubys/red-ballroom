@@ -17,6 +17,9 @@ priv const HEATS_DATA: u32 = 1
 priv const BATCH_SCORES: u32 = 2
 priv const POST_SCORE: u32 = 3
 priv const POST_FEEDBACK: u32 = 4
+priv const SPA: u32 = 5
+priv const TEMPLATES: u32 = 6
+priv const SPA_HEAT: u32 = 7
 
 pub layer Showcase(s: Settings): red.Site needs { red.Cable, sql.Db, std.sys.Clock, std.sys.Fs } {
     fn draw(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -30,6 +33,9 @@ pub layer Showcase(s: Settings): red.Site needs { red.Cable, sql.Db, std.sys.Clo
         red.route(mut b, .Post, "/scores/{judge}/batch", SCORES, BATCH_SCORES)?
         red.route(mut b, .Post, "/scores/{judge}/post", SCORES, POST_SCORE)?
         red.route(mut b, .Post, "/scores/{judge}/post-feedback", SCORES, POST_FEEDBACK)?
+        red.route(mut b, .Get, "/scores/{judge}/heats", SCORES, SPA)?
+        red.route(mut b, .Get, "/scores/{judge}/heats/{heat}", SCORES, SPA_HEAT)?
+        red.route(mut b, .Get, "/templates/scoring.js", SCORES, TEMPLATES)?
     }
 
     fn act(c: red.Context) -> http.Response fails { sql.Error, std.NotFound } {
@@ -40,6 +46,9 @@ pub layer Showcase(s: Settings): red.Site needs { red.Cable, sql.Db, std.sys.Clo
                 .Custom(n) if n == BATCH_SCORES => batch_scores(c, s.db)?,
                 .Custom(n) if n == POST_SCORE => post_score(c, s.db)?,
                 .Custom(n) if n == POST_FEEDBACK => post_feedback(c, s.db)?,
+                .Custom(n) if n == SPA => spa(c, s, false)?,
+                .Custom(n) if n == SPA_HEAT => spa(c, s, true)?,
+                .Custom(n) if n == TEMPLATES => scoring_templates()?,
                 _ => fail std.NotFound {},
             }
         }
@@ -201,4 +210,21 @@ priv fn art_file(s: Settings) -> http.Response needs { sql.Db, std.sys.Fs } fail
     let path = "${s.storage}/${art.key[0..2]}/${art.key[2..4]}/${art.key}"
     let bytes = std.sys.Fs.read(path) ?? fail std.NotFound {}
     http.Response.bytes(200, bytes).with_header("Content-Type", art.content_type ?? "application/octet-stream")
+}
+
+/// `GET /scores/:judge/heats[/:heat]`, `scores#spa`: the judges' app.
+priv fn spa(c: red.Context, s: Settings, at_heat: bool) -> http.Response needs { sql.Db } fails { sql.Error, std.NotFound } {
+    let judge = leading_integer(c.segment(if at_heat { 1 } else { 0 }))
+    if sql.query_as<NewId>("SELECT id FROM people WHERE id = ?", [sql.int(judge)])?.len() == 0 { fail std.NotFound {} }
+    let heat: Option<str> = if at_heat { .Some(c.segment(0)) } else { .None }
+    let style = if c.query("style") != "" { c.query("style") } else { "radio" }
+    http.Response.html(200, spa_page(s, judge, heat, style))
+}
+
+/// `GET /templates/scoring.js`, `templates#scoring`: the scoring views as JavaScript functions,
+/// which Rails converts from ERB on each request. `bin/capture-head` saves them as
+/// `public/templates/scoring.js`.
+priv fn scoring_templates() -> http.Response needs { std.sys.Fs } fails { std.NotFound } {
+    let js = std.sys.Fs.read_text("public/templates/scoring.js") ?? fail std.NotFound {}
+    http.Response.text(200, js).with_content_type("application/javascript; charset=utf-8")
 }

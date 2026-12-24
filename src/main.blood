@@ -30,6 +30,9 @@ pub struct Settings {
     pub locale: str,
     /// Where Active Storage keeps files, `RAILS_STORAGE` (`storage`).
     pub storage: str,
+    /// The path the event's pages are under: `RAILS_RELATIVE_URL_ROOT` and `RAILS_APP_SCOPE`,
+    /// joined, as the judges' app is told (`""` when neither is set).
+    pub base: str,
 }
 
 pub fn Settings.from_env(database: str) -> Settings needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
@@ -43,7 +46,18 @@ pub fn Settings.from_env(database: str) -> Settings needs { std.sys.Env, std.sys
         logo: std.sys.Env.var("SHOWCASE_LOGO") ?? "intertwingly.png",
         locale: (std.sys.Env.var("RAILS_LOCALE") ?? "en_US").replace("_", "-"),
         storage: std.sys.Env.var("RAILS_STORAGE") ?? "storage",
+        base: base_path(std.sys.Env.var("RAILS_RELATIVE_URL_ROOT"), std.sys.Env.var("RAILS_APP_SCOPE")),
     }
 }
 
 priv const DEFAULT_HEAD: str = "<title>Showcase</title>\n<meta charset=\"UTF-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n"
+
+/// `[root, scope].compact.join('/')`.
+priv fn base_path(root: Option<str>, scope: Option<str>) -> str {
+    match (root, scope) {
+        (.Some(r), .Some(p)) => "$r/$p",
+        (.Some(r), .None) => r.clone(),
+        (.None, .Some(p)) => p.clone(),
+        (.None, .None) => "",
+    }
+}

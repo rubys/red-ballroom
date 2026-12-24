@@ -60,8 +60,31 @@ are common. Ruby's `sort_by` keeps tied elements in order on Linux, where showca
 macOS, where 16 of the 39 rotating-ballroom events would get other rooms. `bin/rails-pages`
 therefore makes `sort_by` stable, as production's is.
 
-`bin/survey` counts which features each database uses. After phase 2, maybe the judges' scoring
-data, which the scoring pages fetch as JSON.
+Phase 3, the judges' scoring app, works end to end:
+
+| Route | In showcase |
+|---|---|
+| `GET /scores/:judge/heats[/:heat]` | `scores#spa`: the judges' app, which draws itself from the JSON below |
+| `GET /templates/scoring.js` | `templates#scoring`: the scoring views, which Rails converts from ERB; `bin/capture-head` saves a copy |
+| `GET /scores/:judge/heats/data` | `scores#heats_data`: every heat in the order this judge sees it, with everyone and everything they refer to |
+| `GET /scores/:judge/version/:heat` | `scores#version_check`: whether the app's copy is stale |
+| `POST /scores/:judge/post`, `POST /scores/:judge/post-feedback` | `scores#post`, `scores#post_feedback`: marks, comments and feedback, as they're given |
+| `POST /scores/:judge/batch` | `scores#batch_scores`: what the app queued while offline |
+
+`bin/compare-json` compares the two reads for every judge in every database: of 639 databases Rails
+can answer for, all match (the run found three differences, all now fixed). `bin/compare-writes`
+posts sequences of scores to Rails and to this app, each on its own copy, and compares the responses
+and the scores tables. All 50 events in a sample match, 1,416 requests including category scoring
+and four-part solo marks.
+
+In a browser (headless Chrome), a judge enters a mark online, then another offline. The second
+waits in the app, which says "Offline - score queued", until the connection returns and it is
+uploaded. Rails and this app behave the same, step for step.
+
+Not yet: the judge's preferences (sort order, present, show assignments) and the heat list's QR
+code.
+
+`bin/survey` counts which features each database uses.
 
 Not planned: admin pages, login (Navigator handles it in production), PDFs, spreadsheets and uploads.
 
@@ -79,6 +102,7 @@ DATABASE=~/git/showcase/db/2025-boston.sqlite3 bin/showcase   # http://localhost
 | `RAILS_LOCALE` | `en_US` | Navigator sets it for each event |
 | `SHOWCASE_HEAD` | `head.html` | The page's `<head>`; see below |
 | `SHOWCASE_LOGO`, `RAILS_STORAGE` | `intertwingly.png`, `storage` | As in showcase |
+| `RAILS_RELATIVE_URL_ROOT`, `RAILS_APP_SCOPE` | none | The path the event's pages are under, which the judges' app is told |
 
 Without a head file the pages are unstyled and their JavaScript doesn't run. To use showcase's own
 stylesheets and Stimulus controllers, precompile its assets, move them here, and capture a head that

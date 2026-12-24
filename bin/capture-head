@@ -1,6 +1,7 @@
 #!/usr/bin/env ruby
 # Writes the <head> of a showcase page, as Rails renders it, for this app to serve: its
-# stylesheets and import map name assets by digest, so they must come from the same build.
+# stylesheets and import map name assets by digest, so they must come from the same build. Also
+# writes the judges' app's templates, which Rails converts from ERB, to public/templates/scoring.js.
 #
 #   bin/capture-head DATABASE [OUT]    (OUT defaults to head.html)
 #
@@ -10,6 +11,7 @@ showcase = ENV.fetch('SHOWCASE', File.expand_path('~/git/showcase'))
 database, out = ARGV
 abort 'usage: bin/capture-head DATABASE [OUT]' unless database
 out = File.expand_path(out || 'head.html')
+templates = File.expand_path('public/templates/scoring.js')
 ENV['RAILS_DB_VOLUME'] = File.dirname(File.expand_path(database))
 ENV['RAILS_APP_DB'] = File.basename(database, '.sqlite3')
 Dir.chdir(showcase)
@@ -22,3 +24,10 @@ head = html[%r{<head>(.*)</head>}m, 1] or abort 'no <head> in the page'
 head = head.gsub(/^\s*<meta name="csrf-(param|token)"[^>]*>\n/, '')
 File.write(out, head.strip + "\n")
 puts "wrote #{out}"
+
+_code, _headers, body = Rails.application.routes.call('PATH_INFO' => '/templates/scoring.js', 'REQUEST_METHOD' => 'GET', 'QUERY_STRING' => '')
+js = +''
+body.each { |part| js << part }
+FileUtils.mkdir_p(File.dirname(templates))
+File.write(templates, js)
+puts "wrote #{templates}"
