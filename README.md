@@ -106,17 +106,22 @@ with a release build here and Rails in production mode (Puma with 5 threads, as 
 | Rails | 299 | 33.3 ms | 39.9 ms | 202 MB |
 | Red Ballroom | 871 | 10.5 ms | 22.8 ms | 15 MB |
 
-That's about three times as fast, not the 14 to 20 times Blood Red's blog example shows, because
-this page's time goes to two queries that scan every heat: `heats.number` has no index, and the page
-asks for the newest `updated_at`. Each query, averaged over 1,000 runs:
+That's about three times as fast, not the 14 to 20 times Blood Red's blog example shows. Most of
+the time goes to one query, who's on the floor: a join filtered on `heats.number`, which has no
+index. Averaged over 1,000 runs:
 
 | | bsqlite (Blood) | C SQLite |
 |---|---|---|
-| Who's on the floor (a join filtered on `heats.number`) | 625 µs | 142 µs |
+| Who's on the floor | 625 µs | 142 µs |
 | `max(updated_at)` over heats | 329 µs | 170 µs |
 
+bsqlite scans about as fast as SQLite: reading one column from every heat takes 203 µs, against
+205. The join is slower because bsqlite reads every column the query selects from `heats` for all
+5,692 rows before it applies `number = 12`
+([blood#4440](https://github.com/anomalyco/blood/issues/4440)). Filtering heats in a subquery first
+halves the time, and an index on `heats.number`, added in showcase, brings the query down to 47 µs.
+
 An event with no heats serves 12,356 requests a second. Leaving the file in WAL mode adds only 6%.
-An index on `heats.number`, added in showcase, would help both apps.
 
 ## Sharing the database with Rails
 
