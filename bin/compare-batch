@@ -1,0 +1,161 @@
+#!/usr/bin/env ruby
+# Compares score uploads (POST /scores/:judge/batch) in Rails and in this app, for many event
+# databases.
+#
+#   bin/compare-batch [--out DIR] DATABASE...
+#
+# Each database is copied twice. Batches are made from the database's own scores: a new score, an
+# update, a cleared score, one that changes nothing, empty strings, numbers and strings where ids
+# are expected, a missing heat, none at all, and an unknown judge. Rails posts them to one copy
+# (bin/rails-post), this app to the other; then the responses are compared as JSON and the scores
+# tables row by row, with each timestamp only as changed or not.
+#
+# SHOWCASE names the showcase checkout (~/git/showcase); BLOOD_SHOWCASE this app's binary.
+require 'json'
+require 'net/http'
+require 'fileutils'
+require 'optparse'
+require 'socket'
+require 'tmpdir'
+
+here = File.expand_path('..', __dir__)
+showcase = ENV.fetch('SHOWCASE', File.expand_path('~/git/showcase'))
+binary = ENV.fetch('BLOOD_SHOWCASE', File.join(here, 'bin', 'showcase'))
+out = File.join(Dir.tmpdir, 'showcase-compare-batch')
+OptionParser.new { |o| o.on('--out DIR') { |d| out = d } }.parse!
+abort "usage: bin/compare-batch [--out DIR] DATABASE..." if ARGV.empty?
+work = File.join(out, 'work')
+FileUtils.mkdir_p(work)
+
+# Rows as arrays of strings, NULL as "".
+def sql(db, query)
+  text = IO.popen(['sqlite3', '-json', db, query], &:read)
+  text.strip.empty? ? [] : JSON.parse(text).map { |row| row.values.map(&:to_s) }
+end
+
+def requests_for(db)
+  rng = Random.new(File.basename(db).sum)
+  judges = sql(db, "SELECT id FROM people WHERE type = 'Judge' AND id > 0 ORDER BY id").flatten.map(&:to_i)
+  heats = sql(db, "SELECT id FROM heats WHERE number >= 1 ORDER BY id").flatten.map(&:to_i)
+  return [] if judges.empty? || heats.empty?
+  judge = judges.sample(random: rng)
+  mine = sql(db, "SELECT heat_id, slot, value, comments, good, bad FROM scores WHERE judge_id = #{judge} AND heat_id > 0 ORDER BY id")
+  slot = ->(s) { s.empty? ? nil : s.to_i }
+  fresh = (heats - mine.map { |r| r[0].to_i }).sample(4, random: rng)
+  batch = []
+  batch << { heat: fresh[0], slot: nil, score: 'G' } if fresh[0]
+  batch << { heat: fresh[1].to_s, slot: '2', score: 3, comments: 'Nice frame' } if fresh[1]
+  batch << { heat: fresh[2], score: '', good: '' } if fresh[2]
+  batch << { heat: fresh[3], good: 'FW PO', bad: 'T' } if fresh[3]
+  mine.sample(3, random: rng).each_with_index do |(heat, s, value, comments, good, bad), i|
+    batch << case i
+      when 0 then { heat: heat.to_i, slot: slot[s], score: 'S', comments: 'Better' }
+      when 1 then { heat: heat.to_i, slot: slot[s], score: nil, comments: nil, good: nil, bad: nil }
+      else { heat: heat.to_i, slot: slot[s], score: value.empty? ? nil : value, comments: comments.empty? ? nil : comments,
+             good: good.empty? ? nil : good, bad: bad.empty? ? nil : bad }
+    end
+  end
+  batch << { heat: 99_999_999, score: 'G' }
+  batch << { score: 'G' }
+  [["/scores/#{judge}/batch", JSON.generate(scores: batch)],
+   ["/scores/#{judge}/batch", JSON.generate({})],
+   ['/scores/99999999/batch', JSON.generate(scores: [{ heat: heats.first, score: 'G' }])]]
+end
+
+# The scores table, each timestamp as whether it changed from the original.
+def scores(db, original)
+  before = sql(original, 'SELECT id, created_at, updated_at FROM scores').to_h { |id, c, u| [id, [c, u]] }
+  sql(db, 'SELECT id, judge_id, heat_id, slot, value, comments, good, bad, person_id, created_at, updated_at FROM scores ORDER BY id').map do |*cols, c, u|
+    was = before[cols[0]]
+    cols + [was ? (c == was[0] ? 'created then' : 'created changed') : 'new',
+            was ? (u == was[1] ? 'updated then' : 'updated now') : 'new']
+  end
+end
+
+def free_port
+  s = TCPServer.new('127.0.0.1', 0)
+  s.addr[1].tap { s.close }
+end
+
+totals = Hash.new(0)
+started = Time.now
+ARGV.each do |original|
+  name = File.basename(original, '.sqlite3')
+  next if name == 'index'
+  pristine = File.join(work, "#{name}.sqlite3")
+  FileUtils.cp(original, pristine)
+  requests = requests_for(pristine)
+  if requests.empty?
+    FileUtils.rm_f(pristine)
+    next
+  end
+  rails_db = File.join(work, "#{name}.rails.sqlite3")
+  blood_db = File.join(work, "#{name}.blood.sqlite3")
+  FileUtils.cp(pristine, rails_db)
+  FileUtils.cp(pristine, blood_db)
+  requests_file = File.join(work, "#{name}.requests.json")
+  File.write(requests_file, JSON.generate(requests))
+
+  rails_json = File.join(work, "#{name}.rails.json")
+  ok = system(File.join(__dir__, 'rails-post'), showcase, rails_db, rails_json, requests_file,
+    chdir: showcase, out: File::NULL, err: File.join(work, "#{name}.rails.log"))
+  unless ok && File.exist?(rails_json)
+    totals['rails failed'] += 1
+    puts "#{name}: Rails failed (#{File.join(work, "#{name}.rails.log")})"
+    next
+  end
+  rails = JSON.parse(File.read(rails_json))
+
+  port = free_port
+  dir = Dir.mktmpdir('showcase-run')
+  pid = spawn({ 'DATABASE' => blood_db, 'PORT' => port.to_s, 'RAILS_APP_DB' => name, 'SHOWCASE_HEAD' => '/nonexistent' },
+    binary, chdir: dir, out: File::NULL, err: File.join(work, "#{name}.blood.log"))
+  50.times { break if (TCPSocket.new('127.0.0.1', port).close rescue nil) || false; sleep 0.05 }
+
+  failures = []
+  begin
+    requests.each_with_index do |(path, body), i|
+      totals['requests'] += 1
+      res = Net::HTTP.post(URI("http://127.0.0.1:#{port}#{path}"), body,
+        'Content-Type' => 'application/json', 'Sec-Fetch-Site' => 'same-origin', 'Host' => 'showcase.test')
+      theirs = rails[i]
+      if res.code.to_i != theirs['status']
+        failures << "#{path} #{i}: status #{res.code} vs Rails #{theirs['status']}"
+        next
+      end
+      next unless theirs['status'] == 200
+      a = JSON.parse(theirs['body'])
+      b = JSON.parse(res.body)
+      failures << "#{path} #{i}: Rails #{a.to_json[0, 300]}\n    Blood #{b.to_json[0, 300]}" unless a == b
+    end
+  rescue => e
+    failures << "#{e.class}: #{e.message}"
+  ensure
+    Process.kill('TERM', pid) rescue nil
+    Process.wait(pid) rescue nil
+    FileUtils.rm_rf(dir)
+  end
+  a = scores(rails_db, pristine)
+  b = scores(blood_db, pristine)
+  if a != b
+    (a | b).each_with_index do |_, k|
+      next if a[k] == b[k]
+      failures << "scores: Rails #{a[k].inspect}\n    Blood #{b[k].inspect}"
+      break
+    end
+    failures << "scores: #{a.length} rows vs #{b.length}" if a.length != b.length
+  end
+
+  totals['databases'] += 1
+  if failures.empty?
+    totals['matched'] += 1
+    FileUtils.rm_f([pristine, rails_db, blood_db, rails_json, requests_file])
+  else
+    totals['mismatched'] += 1
+    puts "#{name}: #{failures.length} problem(s)"
+    failures.first(3).each { |f| puts "  #{f}" }
+  end
+end
+puts "databases: #{totals['databases']}, matched: #{totals['matched']}, mismatched: #{totals['mismatched']}, " \
+  "Rails failed: #{totals['rails failed']}, requests: #{totals['requests']}, #{(Time.now - started).round}s"
+exit(totals['mismatched'].zero? && totals['rails failed'].zero? ? 0 : 1)

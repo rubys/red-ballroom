@@ -54,3 +54,224 @@ test "stored times as Rails writes them in JSON" {
     assert iso_millis("2026-12-24 14:13:07.5") == "2026-12-24T14:13:07.500Z"
     assert iso_millis("2026-12-24 14:13:07") == "2026-12-24T14:13:07.000Z"
 }
+
+// ---- batch upload -------------------------------------------------------------------------------
+
+@derive(sql.Row, Eq, Show)
+priv struct StoredScore {
+    id: i64,
+    value: Option<str>,
+    comments: Option<str>,
+    good: Option<str>,
+    bad: Option<str>,
+    updated_at: Option<str>,
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct NewId { id: i64 }
+
+@derive(sql.Row, Eq, Show)
+priv struct AssignJudges { assign_judges: Option<i64> }
+
+/// A member of an uploaded score, as Rails' parameters hand it over: `nil` for absent or `null`.
+priv fn member(item: std.json.Value, key: str) -> Option<std.json.Value> {
+    let v = item.get(key) ?? return .None
+    if v is .Null { .None } else { .Some(v) }
+}
+
+/// A value cast to a string column, as Active Record casts it.
+priv fn as_string(v: Option<std.json.Value>) -> Option<str> {
+    match v {
+        .None => .None,
+        .Some(x) => match x {
+            .Str { value } => .Some(value.clone()),
+            .Number { value } => .Some(value.text.clone()),
+            .Bool { value } => .Some(if value { "t" } else { "f" }),
+            _ => .Some(""),
+        },
+    }
+}
+
+/// `to_i`: an integer, or a string's leading digits (0 for none).
+priv fn ruby_to_i(v: std.json.Value) -> i64 {
+    match v {
+        .Number { value } => std.num.parse_i64(value.text.split(".")[0]) ?? 0,
+        .Str { value } => leading_integer(value),
+        _ => 0,
+    }
+}
+
+priv fn leading_integer(s: str) -> i64 {
+    let t = s.trim_start()
+    let out = ""
+    for i in 0..std.text.len(t) {
+        let b = std.text.byte(t, i)
+        if (b >= 48u8 && b <= 57u8) || (i == 0 && (b == 45u8 || b == 43u8)) { std.text.push_byte(mut out, b) } else { break }
+    }
+    std.num.parse_i64(out) ?? 0
+}
+
+/// How Ruby shows a parameter in an error message: a string as it is, a number as written.
+priv fn shown(v: Option<std.json.Value>) -> str {
+    match v {
+        .None => "",
+        .Some(x) => match x {
+            .Str { value } => value.clone(),
+            .Number { value } => value.text.clone(),
+            .Bool { value } => if value { "true" } else { "false" },
+            _ => "",
+        },
+    }
+}
+
+/// `String#blank?` for an optional value.
+priv fn blank_value(v: Option<str>) -> bool { (v ?? "").trim() == "" }
+
+/// `Time#to_s` for a stored UTC time: `2026-12-24 14:13:07 UTC`.
+priv fn time_to_s(stored: str) -> str {
+    let t = stored.trim()
+    if std.text.len(t) < 19 { return "$t UTC" }
+    "${t[0..19]} UTC"
+}
+
+/// What the live-scores pages refresh on: the time of the last change.
+priv fn broadcast_update(db: str, stamp: str) needs { red.Cable } {
+    let at = time_to_s(stamp)
+    red.broadcast("live-scores-$db", red.turbo_stream("replace", "last-score-update",
+        html"  <span class=\"hidden\" id=\"last-score-update\">$at</span>\n"))
+}
+
+/// `POST /scores/:judge/batch`, `scores#batch_scores`: scores the app queued while offline. Each is
+/// found or created by judge, heat and slot, then given its value, comments and feedback; an empty
+/// one is deleted, unless judges are assigned, when its existence is the assignment. One that fails
+/// is reported and the rest go on.
+pub fn batch_scores(c: red.Context, db: str) -> http.Response needs { red.Cable, sql.Db, std.sys.Clock } fails { sql.Error, std.NotFound } {
+    let judge = std.num.parse_i64(c.segment(0)) ?? leading_integer(c.segment(0))
+    let found = sql.query_as<NewId>("SELECT id FROM people WHERE id = ?", [sql.int(judge)])?
+    if found.len() == 0 { fail std.NotFound {} }
+    let body: std.json.Value = std.json.decode<std.json.Value>(c.body()) ?? std.json.Value.Null
+    let items: Vec<std.json.Value> = match member(body, "scores") {
+        .Some(list) => {
+            let v: Vec<std.json.Value> = []
+            let i = 0u64
+            while true {
+                let x = list.at(i) ?? break
+                v.push(x)
+                i = i + 1
+            }
+            v
+        }
+        .None => [],
+    }
+    let assign = sql.query_as<AssignJudges>("SELECT assign_judges FROM events LIMIT 1", [])?
+    let keep_empty = !(assign.len() > 0 && assign[0].assign_judges == .Some(0))
+
+    let result = sql.tx_write(|mut t: sql.Tx| -> Batch {
+        let id: u64 = t.id()
+        provide { sql.InTx(id) } {
+            apply_batch(judge, items, keep_empty)?
+        }
+    })?
+    // Rails enqueues the broadcasts; they go out once the transaction is over.
+    for stamp in result.stamps { broadcast_update(db, stamp) }
+    let succeeded = result.succeeded
+    let failed = result.failed
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("succeeded")
+    w.begin_array()
+    for s in succeeded {
+        w.begin_object()
+        w.field_i64("heat_id", s.0)
+        w.field("slot", s.1)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("failed")
+    w.begin_array()
+    for f in failed {
+        w.begin_object()
+        w.field("heat_id", f.0)
+        w.field("slot", f.1)
+        w.field_str("error", f.2)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    http.Response.text(200, w.finish()).with_content_type("application/json; charset=utf-8")
+}
+
+
+priv struct Batch {
+    succeeded: Vec<(i64, Option<i64>)>,
+    failed: Vec<(Option<std.json.Value>, Option<i64>, str)>,
+    /// When each change that the live-scores pages hear about happened.
+    stamps: Vec<str>,
+}
+
+priv fn apply_batch(judge: i64, items: Vec<std.json.Value>, keep_empty: bool) -> Batch needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let succeeded: Vec<(i64, Option<i64>)> = []
+    let failed: Vec<(Option<std.json.Value>, Option<i64>, str)> = []
+    let stamps: Vec<str> = []
+    for item in items {
+        let heat_param = member(item, "heat")
+        let slot: Option<i64> = match member(item, "slot") { .Some(v) => .Some(ruby_to_i(v)), .None => .None }
+        // `Heat.find`, which casts a string to its leading integer.
+        let heat_id: Option<i64> = match heat_param { .Some(v) => .Some(ruby_to_i(v)), .None => .None }
+        let heat_found = match heat_id {
+            .Some(h) => sql.query_as<NewId>("SELECT id FROM heats WHERE id = ?", [sql.int(h)])?.len() > 0,
+            .None => false,
+        }
+        if !heat_found {
+            let error = if heat_param is .None { "Couldn't find Heat without an ID" } else { "Couldn't find Heat with 'id'=${shown(heat_param)}" }
+            failed.push((heat_param, slot, error))
+            continue
+        }
+        let heat = heat_id ?? 0
+        let slot_val = match slot { .Some(s) => sql.int(s), .None => sql.null() }
+        let slot_sql = if slot is .Some { "slot = ?" } else { "slot IS ?" }
+        let existing = sql.query_as<StoredScore>(
+            "SELECT id, value, comments, good, bad, updated_at FROM scores WHERE judge_id = ? AND heat_id = ? AND $slot_sql ORDER BY id LIMIT 1",
+            [sql.int(judge), sql.int(heat), slot_val.clone()])?
+        let score = if existing.len() > 0 { existing[0].clone() } else {
+            let now = red.db_now()
+            let row = sql.returning_one<NewId>(
+                "INSERT INTO scores (judge_id, heat_id, slot, created_at, updated_at) VALUES (?, ?, ?, ?, ?) RETURNING id",
+                [sql.int(judge), sql.int(heat), slot_val, sql.text(now), sql.text(now)])?
+            StoredScore { id: row.id, value: .None, comments: .None, good: .None, bad: .None, updated_at: .Some(now) }
+        }
+        let value = as_string(member(item, "score"))
+        let comments = as_string(member(item, "comments"))
+        let good = as_string(member(item, "good"))
+        let bad = as_string(member(item, "bad"))
+        let has_data = value is .Some || comments is .Some || good is .Some || bad is .Some
+        let empty = blank_value(value) && blank_value(comments) && blank_value(good) && blank_value(bad)
+        if empty && !keep_empty {
+            let _ = sql.exec("DELETE FROM scores WHERE id = ?", [sql.int(score.id)])?
+            if has_data { stamps.push(red.db_now()) }
+        } else {
+            let stamp = (score.updated_at ?? "").clone()
+            if value != score.value || comments != score.comments || good != score.good || bad != score.bad {
+                stamp = red.db_now()
+                let _ = sql.exec("UPDATE scores SET value = ?, comments = ?, good = ?, bad = ?, updated_at = ? WHERE id = ?",
+                    [opt_text(value), opt_text(comments), opt_text(good), opt_text(bad), sql.text(stamp), sql.int(score.id)])?
+            }
+            if has_data { stamps.push(stamp) }
+        }
+        succeeded.push((heat, slot))
+    }
+
+    Batch { succeeded, failed, stamps }
+}
+
+priv fn opt_text(v: Option<str>) -> sql.Val {
+    match v { .Some(s) => sql.text(s), .None => sql.null() }
+}
+
+test "leading integers as Ruby's to_i reads them" {
+    assert leading_integer("12") == 12
+    assert leading_integer("12abc") == 12
+    assert leading_integer("") == 0
+    assert leading_integer("abc") == 0
+    assert time_to_s("2026-12-24 14:13:07.618273") == "2026-12-24 14:13:07 UTC"
+}
