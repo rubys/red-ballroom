@@ -8,6 +8,7 @@ priv const START_HEAT: u32 = 1
 priv const COUNTER_ART: u32 = 2
 // http wants a number of its own for each route, even two that do the same.
 priv const PUBLIC_COUNTER: u32 = 3
+priv const PUBLIC_HEATS: u32 = 4
 
 pub layer Showcase(s: Settings): red.Site needs { red.Cable, sql.Db, std.sys.Clock, std.sys.Fs } {
     fn draw(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -15,6 +16,7 @@ pub layer Showcase(s: Settings): red.Site needs { red.Cable, sql.Db, std.sys.Clo
         red.route(mut b, .Get, "/event/counter", EVENT, COUNTER)?
         red.route(mut b, .Post, "/event/start_heat", EVENT, START_HEAT)?
         red.route(mut b, .Get, "/event/counter_art", EVENT, COUNTER_ART)?
+        red.route(mut b, .Get, "/public/heats", EVENT, PUBLIC_HEATS)?
     }
 
     fn act(c: red.Context) -> http.Response fails { sql.Error, std.NotFound } {
@@ -22,6 +24,7 @@ pub layer Showcase(s: Settings): red.Site needs { red.Cable, sql.Db, std.sys.Clo
             .Custom(n) if n == COUNTER || n == PUBLIC_COUNTER => counter(c, s)?,
             .Custom(n) if n == START_HEAT => start_heat(c, s)?,
             .Custom(n) if n == COUNTER_ART => art_file(s)?,
+            .Custom(n) if n == PUBLIC_HEATS => heat_list(c, s)?,
             _ => fail std.NotFound {},
         }
     }
@@ -66,6 +69,61 @@ priv fn current_heat(event: Event) -> http.SafeHtml needs { sql.Db } fails { sql
         }
     }
     heat_partial(event, updated, couples, dance)
+}
+
+/// `GET /public/heats`, `heats#mobile`: every heat, for phones in the audience. `?q=` (or
+/// `?search=`) fills the search box, which the page's script applies.
+priv fn heat_list(c: red.Context, s: Settings) -> http.Response needs { red.Cable, sql.Db, std.sys.Clock } fails { sql.Error, std.NotFound } {
+    let event = current_event()?
+    let search = if c.query("q") != "" { c.query("q") } else { c.query("search") }
+    let groups = heat_groups(listed_heats()?)
+    let dancers = formation_dancers()?
+    // showcase's clock is local time; this one is UTC, which only matters for dates without a year.
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let starts = start_times(event, agenda_data()?, groups, now / 86_400, now)
+    let combine = event.heat_range_cat == .Some(1)
+    let lead_first_always = event.column_order == .Some(1)
+    let html_heats: Vec<http.SafeHtml> = []
+    for group in groups {
+        let first = group[0].clone()
+        let key = std.f64.abs(first.number)
+        let category = first.category ?? ""
+        let same_category = first.open_category_id == first.closed_category_id
+        let label = if combine && (category == "Open" || category == "Closed") && same_category { "" } else { category.clone() }
+        let combo: Option<str> = if category == "Solo" { first.combo_dance.clone() } else { .None }
+        // `@start[number]`: an Array, so a fractional number reads its whole part's time.
+        let time: Option<str> = match starts {
+            .Some(times) => {
+                let index = key.to_i64().to_u64()
+                .Some(if index < times.len() && times[index] is .Some(t) { format_time(t, s.locale) } else { "" })
+            }
+            .None => .None,
+        }
+        // Rows: `sort_by { |h| [(h.ballroom || lookup).to_s, h.entry.lead.back || 0] }`, skipping
+        // scratched heats.
+        let on_floor = group.filter({ h => h.number > 0.0 })
+        on_floor.sort_by { a, b =>
+            let r = (a.ballroom ?? "").cmp(b.ballroom ?? "")
+            if r != .Equal { return r }
+            (a.back ?? 0).cmp(b.back ?? 0)
+        }
+        let rows: Vec<http.SafeHtml> = []
+        for h in on_floor {
+            let solo = (h.category ?? "") == "Solo"
+            let lead = (h.lead_id, display_name(h.lead_name ?? ""))
+            let follow = (h.follow_id, display_name(h.follow_name ?? ""))
+            let pair = if lead_first_always || (h.lead_type ?? "") == "Student" { (lead, follow) } else { (follow, lead) }
+            let one = if pair.0.0 != 0 { pair.0.1.clone() } else { "" }
+            let two = if pair.1.0 != 0 { pair.1.1.clone() } else { "" }
+            let names = html"$one - $two"
+            if h.solo_id is .Some(id) {
+                for name in dancers_of(dancers, id) { names = html"$names\n    - $name" }
+            }
+            rows.push(listed_row_html(h.back, solo, names, h.ballroom ?? ""))
+        }
+        html_heats.push(listed_heat_html(heat_number(key), label, first.dance ?? "", combo, time, rows))
+    }
+    http.Response.html(200, heats_page(s, search, current_heat(event)?, html_heats))
 }
 
 /// The names of everyone but `Nobody`, the person with id 0 who fills an empty place.

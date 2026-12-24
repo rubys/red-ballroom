@@ -1,0 +1,290 @@
+/// Dates and times as showcase reads them from free text. showcase hands categories' days and times,
+/// and the event's date, to the Chronic gem; this covers the forms the databases hold, which
+/// `bin/survey` lists, and falls back as showcase does when a string can't be read.
+///
+/// Times are seconds since 1970-01-01 in local time, without a time zone: showcase only ever
+/// shows the time of day.
+namespace showcase
+
+priv const DAY: i64 = 86_400
+
+/// Days since 1970-01-01 for a proleptic Gregorian date.
+pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let yy = if m <= 2 { y - 1 } else { y }
+    let era = (if yy >= 0 { yy } else { yy - 399 }) / 400
+    let yoe = yy - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146_097 + doe - 719_468
+}
+
+/// The weekday of a day count: 0 is Sunday.
+pub fn weekday(days: i64) -> i64 {
+    let w = (days + 4) % 7
+    if w < 0 { w + 7 } else { w }
+}
+
+/// The year and month of a day count.
+pub fn year_month(days: i64) -> (i64, i64) {
+    let z = days + 719_468
+    let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    (yoe + era * 400 + (if m <= 2 { 1 } else { 0 }), m)
+}
+
+/// Floors `t` to its day's midnight.
+pub fn midnight(t: i64) -> i64 {
+    let d = t / DAY
+    (if t < 0 && d * DAY != t { d - 1 } else { d }) * DAY
+}
+
+priv fn digits(s: str) -> bool {
+    let b: [u8] = s
+    b.len() > 0 && b.all({ c => std.text.is_ascii_digit(c) })
+}
+
+priv fn number(s: str) -> i64 { (try std.num.parse_i64(s)).ok() ?? 0 }
+
+/// A category's time as seconds after midnight. showcase reads `H:MM` with `Time.parse` and
+/// anything else with Chronic, which reads `7pm`, `7:30 p.m.`, `9a`, `0930a`, `7.30pm`, `130p`, and
+/// a bare hour, where 1 to 5 mean the afternoon. `None` is a time Chronic can't read either.
+pub fn time_of_day(raw: str) -> Option<i64> {
+    // Time.parse, for `/^\d{1,2}:\d{2}$/`.
+    let colon = raw.split(":")
+    if colon.len() == 2 && digits(colon[0]) && colon[0].len() <= 2 && digits(colon[1]) && colon[1].len() == 2 {
+        let h = number(colon[0])
+        let m = number(colon[1])
+        if h > 23 || m > 59 { return .None }
+        return .Some(h * 3600 + m * 60)
+    }
+    let t = std.text.ascii_lower_str(raw.trim())
+    // The meridiem, if any: a, am, a.m, a.m. (and p ...), with or without a space before it.
+    let meridiem = 0i64
+    for suffix in ["a.m.", "a.m", "am", "a", "p.m.", "p.m", "pm", "p"] {
+        if t.ends_with(suffix) && t.len() > suffix.len() {
+            meridiem = if suffix.starts_with("a") { 1 } else { 2 }
+            t = t[0..t.len() - suffix.len()].trim_end().clone()
+            break
+        }
+    }
+    let h = 0i64
+    let m = 0i64
+    let sep = if t.split(":").len() == 2 { ":" } else if t.split(".").len() == 2 { "." } else { "" }
+    if sep != "" {
+        let parts = t.split(sep)
+        if !digits(parts[0]) || parts[0].len() > 2 || !digits(parts[1]) || parts[1].len() > 2 { return .None }
+        h = number(parts[0])
+        m = number(parts[1])
+    } else if digits(t) && t.len() <= 2 {
+        h = number(t)
+    } else if digits(t) && t.len() <= 4 {
+        h = number(t[0..t.len() - 2])
+        m = number(t[t.len() - 2..t.len()])
+    } else {
+        return .None
+    }
+    if m > 59 { return .None }
+    if meridiem != 0 {
+        if h < 1 || h > 12 { return .None }
+        if meridiem == 1 && h == 12 { h = 0 }
+        if meridiem == 2 && h < 12 { h = h + 12 }
+    } else if h >= 1 && h <= 5 {
+        h = h + 12
+    } else if h == 24 {
+        h = 0
+    } else if h > 24 {
+        return .None
+    }
+    .Some(h * 3600 + m * 60)
+}
+
+priv const MONTHS: [str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+priv const WEEKDAYS: [str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"]
+
+priv fn month_of(word: str) -> Option<i64> {
+    let w = std.text.ascii_lower_str(word).replace(".", "")
+    if w.len() < 3 { return .None }
+    for i in 0..12u64 {
+        if w.starts_with(MONTHS[i]) { return .Some(i.to_i64() + 1) }
+    }
+    .None
+}
+
+/// The weekday a word names, 0 for Sunday, as Chronic reads "Friday" or "Friday Night".
+pub fn weekday_of(text: str) -> Option<i64> {
+    let words = std.text.ascii_lower_str(text.trim()).replace(",", " ").split(" ").filter({ w => w != "" })
+    if words.len() == 0 { return .None }
+    let w = words[0].clone()
+    if w.len() < 3 { return .None }
+    for i in 0..7u64 {
+        if w.starts_with(WEEKDAYS[i]) { return .Some(i.to_i64()) }
+    }
+    .None
+}
+
+/// A day of the month with or without its ordinal: `9`, `9th`, `21st`.
+priv fn day_of(word: str) -> Option<i64> {
+    let w = word.replace(",", "")
+    for suffix in ["st", "nd", "rd", "th"] {
+        if w.ends_with(suffix) { w = w[0..w.len() - 2].clone() }
+    }
+    if !digits(w) || w.len() > 2 { return .None }
+    let d = number(w)
+    if d >= 1 && d <= 31 { .Some(d) } else { .None }
+}
+
+priv fn year_of(word: str) -> Option<i64> {
+    let w = word.replace(",", "")
+    if digits(w) && w.len() == 4 { .Some(number(w)) } else if digits(w) && w.len() == 2 { .Some(2000 + number(w)) } else { .None }
+}
+
+/// `Event.parse_date(date, guess: false)&.begin`: the event's first day, at midnight. A date without
+/// a year is this year's unless its month has passed, as Chronic guesses from `today` (a day
+/// count). A bare four-digit number is a time today, as Chronic reads it.
+pub fn event_date(date: str, today: i64) -> Option<i64> {
+    let d = date.trim().clone()
+    let dashes = d.split("-")
+    // `2026-11-14`, or a range `2026-11-14 - 2026-11-15`, which starts on its first day.
+    if d.split(" - ").len() == 2 {
+        let both = d.split(" - ")
+        if both.all({ p => p.split("-").len() == 3 }) {
+            let first = event_date(both[0], today)
+            return if first is .Some { first } else { event_date(both[1], today) }
+        }
+    }
+    let numeric: Option<Vec<str>> = if dashes.len() == 3 && dashes.all({ p => digits(p) }) {
+        .Some(dashes)
+    } else if d.split("/").len() == 3 && d.split("/").all({ p => digits(p) }) {
+        .Some(d.split("/"))
+    } else if d.split(".").len() == 3 && d.split(".").all({ p => digits(p) }) {
+        // Day first, as in `08.12.2024`.
+        let p = d.split(".")
+        return .Some(days_from_civil(year_of(p[2]) ?? 0, number(p[1]), number(p[0])) * DAY)
+    } else {
+        .None
+    }
+    if numeric is .Some(p) {
+        if p[0].len() == 4 { return .Some(days_from_civil(number(p[0]), number(p[1]), number(p[2])) * DAY) }
+        let a = number(p[0])
+        let b = number(p[1])
+        let y = year_of(p[2]) ?? return .None
+        // Month first, unless the first can't be a month.
+        return if a > 12 { .Some(days_from_civil(y, b, a) * DAY) } else { .Some(days_from_civil(y, a, b) * DAY) }
+    }
+    if digits(d) && d.len() == 4 {
+        let n = number(d)
+        return .Some(today * DAY + (n / 100) * 3600 + (n % 100) * 60)
+    }
+    // Words: drop a leading weekday, the second day of a range ("26-27", "15 & 16", "16 and
+    // 17"), "of", and commas; then find a month, a day and maybe a year.
+    let words = d.replace(",", " ").replace("&", " & ").split(" ").filter({ w => w != "" })
+    let month: Option<i64> = .None
+    let day: Option<i64> = .None
+    let year: Option<i64> = .None
+    let skip = false
+    for w in words {
+        if skip { skip = false; continue }
+        if w == "&" || std.text.ascii_lower_str(w) == "and" { skip = true; continue }
+        let first = w.split("-")[0].clone()
+        if month is .None && month_of(first) is .Some(m) { month = .Some(m); continue }
+        if day is .None && day_of(first) is .Some(n) { day = .Some(n); continue }
+        if year is .None && day is .Some && year_of(first) is .Some(y) && first.len() == 4 { year = .Some(y); continue }
+    }
+    let .Some(m) = month else { return .None }
+    let .Some(dd) = day else { return .None }
+    let y = match year {
+        .Some(y) => y,
+        .None => {
+            let (ty, tm) = year_month(today)
+            if m < tm { ty + 1 } else { ty }
+        }
+    }
+    .Some(days_from_civil(y, m, dd) * DAY)
+}
+
+/// The midnight a category's day names, from `from`, a day count: an ISO date, or the first day on
+/// or after `from` that falls on a named weekday.
+pub fn category_day(day: str, from: i64) -> Option<i64> {
+    let d = day.trim()
+    let p = d.split("-")
+    if p.len() == 3 && p.all({ x => digits(x) }) && p[0].len() == 4 {
+        return .Some(days_from_civil(number(p[0]), number(p[1]), number(p[2])) * DAY)
+    }
+    let w = weekday_of(d) ?? return .None
+    let ahead = (w - weekday(from) + 7) % 7
+    .Some((from + ahead) * DAY)
+}
+
+/// `Locale.format_time`: `2:30 pm` for English locales and French Canadian, `14:30` elsewhere.
+pub fn format_time(t: i64, locale: str) -> str {
+    let s = t - midnight(t)
+    let h = s / 3600
+    let m = (s % 3600) / 60
+    let mm = if m < 10 { "0$m" } else { "$m" }
+    let twelve = ["en-US", "en-GB", "en-CA", "en-AU", "fr-CA"].any({ l => l == locale })
+    let known = ["fr-FR", "pl-PL", "de-DE", "es-ES", "it-IT", "uk-UA", "ro-RO", "ja-JP"].any({ l => l == locale })
+    if twelve || !known {
+        let hh = if h % 12 == 0 { 12 } else { h % 12 }
+        let half = if h < 12 { "am" } else { "pm" }
+        "$hh:$mm $half"
+    } else {
+        let hh = if h < 10 { "0$h" } else { "$h" }
+        "$hh:$mm"
+    }
+}
+
+test "civil dates and weekdays" {
+    assert days_from_civil(1970, 1, 1) == 0
+    assert weekday(days_from_civil(2026, 3, 14)) == 6
+    assert year_month(days_from_civil(2024, 2, 29)) == (2024, 2)
+    assert midnight(days_from_civil(2026, 3, 14) * DAY + 3600) == days_from_civil(2026, 3, 14) * DAY
+}
+
+priv fn on(y: i64, m: i64, d: i64) -> Option<i64> { .Some(days_from_civil(y, m, d) * DAY) }
+
+test "event dates read as Chronic reads them" {
+    let today = days_from_civil(2026, 12, 24)
+    assert event_date("2026-11-14", today) == on(2026, 11, 14)
+    assert event_date("2025-10-31 - 2025-11-01", today) == on(2025, 10, 31)
+    assert event_date("02/27/2024", today) == on(2024, 2, 27)
+    assert event_date("1/11/25", today) == on(2025, 1, 11)
+    assert event_date("23/11/2025", today) == on(2025, 11, 23)
+    assert event_date("08.12.2024", today) == on(2024, 12, 8)
+    assert event_date("11-11-23", today) == on(2023, 11, 11)
+    assert event_date("April 27, 2024", today) == on(2024, 4, 27)
+    assert event_date("Saturday January 13, 2024", today) == on(2024, 1, 13)
+    assert event_date("11th November 2023", today) == on(2023, 11, 11)
+    assert event_date("15 & 16 June 2024", today) == on(2024, 6, 15)
+    assert event_date("23-24 September 2022", today) == on(2022, 9, 23)
+    assert event_date("January 26-27 2024", today) == on(2024, 1, 26)
+    assert event_date("August 16 and 17 2024", today) == on(2024, 8, 16)
+    assert event_date("Dec. 4th, 2022", today) == on(2022, 12, 4)
+    assert event_date("25th of MAy", today) == on(2027, 5, 25)
+    assert event_date("December 7th", today) == on(2026, 12, 7)
+    assert event_date("Jan 27 & 28", today) == on(2027, 1, 27)
+    assert event_date("2025", today) == .Some(today * DAY + 20 * 3600 + 25 * 60)
+}
+
+test "category days" {
+    let sat = days_from_civil(2026, 3, 14)
+    assert category_day("Saturday", sat) == .Some(sat * DAY)
+    assert category_day("Friday", sat) == .Some((sat + 6) * DAY)
+    assert category_day("Sunday", sat) == .Some((sat + 1) * DAY)
+    assert category_day("Friday Night", sat) == .Some((sat + 6) * DAY)
+    assert category_day("2026-12-12", sat) == .Some(days_from_civil(2026, 12, 12) * DAY)
+    assert category_day("MyString", sat) == .None
+}
+
+test "times of day by locale" {
+    let t = days_from_civil(2026, 3, 14) * DAY
+    assert format_time(t + 14 * 3600 + 30 * 60, "en-US") == "2:30 pm"
+    assert format_time(t + 9 * 60, "en-GB") == "12:09 am"
+    assert format_time(t + 12 * 3600, "en-US") == "12:00 pm"
+    assert format_time(t + 9 * 3600 + 5 * 60, "it-IT") == "09:05"
+    assert format_time(t + 9 * 3600, "xx-YY") == "9:00 am"
+}

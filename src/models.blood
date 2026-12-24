@@ -10,6 +10,13 @@ pub struct Event {
     pub current_heat: Option<i64>,
     pub column_order: Option<i64>,
     pub counter_color: Option<str>,
+    /// `1` lists open and closed heats of a dance together, without saying which.
+    pub heat_range_cat: Option<i64>,
+    /// Free text, such as `2026-03-14` or `March 14th`: start times count from it.
+    pub date: Option<str>,
+    /// Seconds a heat takes, and a solo; without a heat length there are no start times.
+    pub heat_length: Option<i64>,
+    pub solo_length: Option<i64>,
 }
 
 /// `Event.sole`.
@@ -51,6 +58,87 @@ pub fn on_floor(number: i64) -> Vec<OnFloor> needs { sql.Db } fails { sql.Error 
         ORDER BY heats.id
         """, [sql.int(number)])?
 }
+
+/// A heat as the heat list shows it, with the people `Heat#entry` leads to and its solo, if any.
+@derive(sql.Row, Eq, Show)
+pub struct ListedHeat {
+    pub id: i64,
+    pub number: f64,
+    pub category: Option<str>,
+    pub ballroom: Option<str>,
+    pub dance_id: Option<i64>,
+    pub dance: Option<str>,
+    pub open_category_id: Option<i64>,
+    pub closed_category_id: Option<i64>,
+    pub lead_id: i64,
+    pub lead_name: Option<str>,
+    pub lead_type: Option<str>,
+    pub back: Option<i64>,
+    pub follow_id: i64,
+    pub follow_name: Option<str>,
+    pub solo_id: Option<i64>,
+    pub combo_dance: Option<str>,
+    pub entry_id: i64,
+    pub follow_type: Option<str>,
+    /// `Solo#category_override`.
+    pub override_id: Option<i64>,
+}
+
+/// Every heat with a number, scratched ones (below zero) included, by `abs(number)` as
+/// `generate_agenda` reads them. A heat with two solos, which `has_one` doesn't expect, is listed
+/// once, with the first.
+pub fn listed_heats() -> Vec<ListedHeat> needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<ListedHeat>("""
+        SELECT heats.id, heats.number, heats.category, heats.ballroom, heats.dance_id,
+          dances.name AS dance, dances.open_category_id, dances.closed_category_id,
+          leads.id AS lead_id, leads.name AS lead_name, leads.type AS lead_type, leads.back,
+          follows.id AS follow_id, follows.name AS follow_name,
+          solos.id AS solo_id, combo.name AS combo_dance,
+          heats.entry_id, follows.type AS follow_type, solos.category_override_id AS override_id
+        FROM heats
+        JOIN entries ON entries.id = heats.entry_id
+        JOIN people leads ON leads.id = entries.lead_id
+        JOIN people follows ON follows.id = entries.follow_id
+        LEFT JOIN dances ON dances.id = heats.dance_id
+        LEFT JOIN solos ON solos.heat_id = heats.id
+        LEFT JOIN dances combo ON combo.id = solos.combo_dance_id
+        WHERE heats.number IS NOT NULL AND heats.number != 0
+        ORDER BY abs(heats.number), heats.id, solos.id
+        """, [])?
+    let heats: Vec<ListedHeat> = []
+    for row in rows {
+        if heats.len() > 0 && heats[heats.len() - 1].id == row.id { continue }
+        heats.push(row.clone())
+    }
+    heats
+}
+
+/// The people dancing in solos' formations, by solo and then in formation order.
+pub fn formation_dancers() -> Vec<Dancer> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Dancer>("""
+        SELECT formations.solo_id, people.name FROM formations JOIN people ON people.id = formations.person_id
+        WHERE formations.on_floor ORDER BY formations.solo_id, formations.id
+        """, [])?
+}
+
+/// The display names of `solo`'s dancers, from `dancers` as `formation_dancers` orders them.
+pub fn dancers_of(dancers: Vec<Dancer>, solo: i64) -> Vec<str> {
+    let lo = 0u64
+    let hi = dancers.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if dancers[mid].solo_id < solo { lo = mid + 1 } else { hi = mid }
+    }
+    let names: Vec<str> = []
+    while lo < dancers.len() && dancers[lo].solo_id == solo {
+        names.push(display_name(dancers[lo].name ?? ""))
+        lo = lo + 1
+    }
+    names
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct Dancer { pub solo_id: i64, pub name: Option<str> }
 
 @derive(sql.Row)
 priv struct Name { name: Option<str> }
@@ -112,4 +200,19 @@ test "display names put the first name first" {
     assert display_name("Last, ") == "Last"
     assert display_name("a, b, c") == "b c a"
     assert display_name("") == ""
+}
+
+/// A heat number as `Heat#number` gives it: whole numbers without `.0`.
+pub fn heat_number(n: f64) -> str {
+    let text = "$n"
+    if text.ends_with(".0") { text[0..text.len() - 2].clone() } else { text }
+}
+
+test "heat numbers drop a trailing .0" {
+    let whole: f64 = 12.0
+    let half: f64 = 12.5
+    let quarter: f64 = 101.25
+    assert heat_number(whole) == "12"
+    assert heat_number(half) == "12.5"
+    assert heat_number(quarter) == "101.25"
 }

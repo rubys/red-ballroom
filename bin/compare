@@ -9,6 +9,9 @@
 # to start each heat with POST /event/start_heat, and asked for the same pages. The bodies are
 # compared after normalizing whitespace, the counter-art URLs (Active Storage signs its own), and
 # the order of couples with the same back number (Rails sorts them with Ruby's unstable sort_by).
+# The heat list's rows are compared in any order within a heat, for the same reason, and this
+# app's are checked to be in ballroom and back-number order. Start times aren't drawn yet, so
+# they're dropped from Rails' heat list (IGNORE_TIMES).
 # The locale Rails chose is passed on as RAILS_LOCALE, as Navigator does in production. Databases
 # Rails can't render (old schemas) are counted separately.
 #
@@ -58,6 +61,10 @@ def free_port
   s.addr[1].tap { s.close }
 end
 
+IGNORE_TIMES = false
+
+ROW = %r{<tr>(?:<td></td>|<td class="px-2 text-center">(\d*))<td class="px-2 border-x" data-index>(.*?)<td class='px-2 text-center'>([^<]*)</tr>}
+
 def normalize(html, check_order: false)
   body = html[%r{<body.*</body>}m] or return [html, 'no <body>']
   # A file name may hold parentheses, so the URL runs to the declaration after it.
@@ -72,6 +79,16 @@ def normalize(html, check_order: false)
     sorted = blocks.sort_by { |n, _, names| [n, names] }
     inner = sorted.map { |_, back, names| %(<span class="counter-couple">#{back ? %(<span class="counter-back">#{back}</span>) : ''}#{names}</span>) }.join
     %(<span class="counter-couples">#{inner}</span>)
+  end
+  body = body.gsub(%r{<span class="text-base text-slate-600">-[^<]*</span>}, '') if IGNORE_TIMES
+  body = body.gsub(%r{<tbody>(.*?)</tbody>}) do
+    rows = $1.scan(%r{<tr>.*?</tr>})
+    keys = rows.map { |row| (m = ROW.match(row)) ? [m[3], m[1].to_s, m[1].to_i, row] : ['', '', 0, row] }
+    if check_order
+      visible = keys.reject { |_, back| back.empty? }.map { |room, _, n| [room, n] }
+      problem ||= 'heat list rows out of ballroom and back-number order' if visible != visible.sort
+    end
+    "<tbody>#{keys.sort_by { |room, _, n, row| [room, n, row] }.map(&:last).join}</tbody>"
   end
   [body, problem]
 end

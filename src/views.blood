@@ -1,9 +1,14 @@
 /// The pages, matching the DOM of the showcase views they come from.
 namespace showcase
 
-/// `layouts/application.html.erb`, for a page without tabs.
-priv fn layout(s: Settings, main_class: str, body: http.SafeHtml) -> http.SafeHtml {
+/// `layouts/application.html.erb`, for a page without tabs. `logo: false` is `@nologo`.
+priv fn layout(s: Settings, main_class: str, body: http.SafeHtml, logo: bool = true) -> http.SafeHtml {
     let head = http.SafeHtml.raw_trusted(s.head.clone())
+    let home = if logo {
+        html"<a rel=\"home\" href=\"/\">\n  <img class=\"absolute right-4 top-4 w-28 -z-20\" src=\"/${s.logo}\" />\n</a>"
+    } else {
+        html.empty()
+    }
     html"""
     <!DOCTYPE html>
     <html>
@@ -13,9 +18,7 @@ priv fn layout(s: Settings, main_class: str, body: http.SafeHtml) -> http.SafeHt
 
       <body data-controller='turbo-streams post-console-log' data-turbo-prefetch="false" data-locale="${s.locale}">
 
-        <a rel="home" href="/">
-          <img class="absolute right-4 top-4 w-28 -z-20" src="/${s.logo}" />
-    </a>
+        $home
         <main class="$main_class print:mx-0">
           $body
         </main>
@@ -82,6 +85,80 @@ pub fn heat_partial(event: Event, updated: Option<i64>, couples: Vec<http.SafeHt
       <span class="counter-number">$number</span>
       $details
     </span>
+    """
+}
+
+/// `heats/mobile.html.erb`, the heat list on `/public/heats`: the current heat, a search box,
+/// and every heat with who dances in it.
+pub fn heats_page(s: Settings, search: str, current: http.SafeHtml, heats: Vec<http.SafeHtml>) -> http.SafeHtml needs { red.Cable } {
+    layout(s, "mx-0", html"""
+    <div class='h-screen flex flex-col w-full' data-controller="heat-search">
+
+    <div class='flex flex-col'>
+      ${red.turbo_stream_from("current-heat-${s.db}")}
+      <div class='bg-orange-300 text-center text-3xl'>Current: 
+        <span class='text-sky-500 font-bold'>
+          $current
+        </span>
+      </div>
+
+      <div class='text-center my-2'>
+        Search:
+        <input class='border' data-heat-search-target="input" value="$search">
+      </div>
+    </div>
+
+    <div class="flex flex-1 w-screen overflow-y-auto">
+    <table class="w-full table-auto">
+      $heats
+    </table>
+    </div>
+
+    <ul class='flex mx-auto' data-heat-search-target="nav">
+    <li><div class="border p-2" rel="prev">Previous</div></li>
+    <li class="mx-4"><div class="border p-2">1</div></li>
+    <li><div class="border p-2" rel="next">Next</div></li>
+    </ul>
+    </div>
+    """, false)
+}
+
+/// One heat number in the heat list: its heading, then a row for each couple or solo.
+pub fn listed_heat_html(number: str, label: str, dance: str, combo: Option<str>, time: Option<str>, rows: Vec<http.SafeHtml>) -> http.SafeHtml {
+    let category = if label != "" { html"$label" } else { html.empty() }
+    let second = match combo { .Some(name) => html"/ $name", .None => html.empty() }
+    let start = match time { .Some(t) => html"<span class=\"text-base text-slate-600\">- $t</span>", .None => html.empty() }
+    html"""
+      <thead>
+      <tr class="bg-slate-200">
+        <td colspan="3" class='px-4 py-2 font-bold text-xl'>
+          <span class='text-sky-500'>$number</span>:
+          $category
+          $dance
+          $second
+          $start
+        </td>
+      </tr>
+      </thead>
+      <tbody>
+      $rows
+      </tbody>
+    """
+}
+
+/// A row of the heat list. A solo leaves the back number out; `names` lists the dancers.
+pub fn listed_row_html(back: Option<i64>, solo: bool, names: http.SafeHtml, ballroom: str) -> http.SafeHtml {
+    let first = if solo {
+        html"<td></td>"
+    } else {
+        match back { .Some(n) => html"<td class=\"px-2 text-center\">$n", .None => html"<td class=\"px-2 text-center\">" }
+    }
+    html"""
+      <tr>
+        $first
+        <td class="px-2 border-x" data-index>$names
+        <td class='px-2 text-center'>$ballroom
+      </tr>
     """
 }
 

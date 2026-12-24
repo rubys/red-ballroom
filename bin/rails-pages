@@ -1,5 +1,6 @@
 #!/usr/bin/env ruby
-# Renders counter pages in showcase's Rails app, in-process, for a list of current heats.
+# Renders counter pages in showcase's Rails app, in-process, for a list of current heats, and the
+# heat list for the first of them.
 #
 #   rails-pages SHOWCASE_DIR DATABASE OUT.json HEAT...
 #
@@ -26,12 +27,18 @@ def page(path)
   { 'status' => code, 'html' => html.force_encoding('utf-8') }
 end
 
+# A search box value that needs escaping.
+SEARCH = '/public/heats?q=O%27Brien+%26+%22Jo%22'
+
 pages = {}
-heats.each do |heat|
+heats.each_with_index do |heat, index|
   Event.current.update_columns(current_heat: heat == 'none' ? nil : Integer(heat))
   pages[heat] = {
     '/public/counter' => page('/public/counter'),
     '/public/counter?names=1' => page('/public/counter?names=1'),
   }
+  next unless index.zero?
+  pages[heat]['/public/heats'] = page('/public/heats')
+  pages[heat][SEARCH] = page(SEARCH)
 end
 File.write(out, JSON.generate(pages))
