@@ -1,0 +1,223 @@
+/// Red Ballroom in a browser: the whole app, compiled to WebAssembly, answering the requests a
+/// worker hands it from a copy of the tables judging reads.
+///
+/// The host loads the server's JSON (`GET /offline/{judge}/data`) with `rb_open`, passes each
+/// request to `rb_request`, reads the answer with `rb_read`, takes what the judge has changed with
+/// `rb_changes` to keep and to send, and after a cold start puts those changes back with
+/// `rb_apply`. The database is a file in an in-memory volume that is mounted for each call, so
+/// nothing is copied between requests.
+namespace worker
+
+struct State {
+    /// The in-memory volume that holds `/event.sqlite3`, between calls.
+    volume: std.sys.MemoryVolume,
+    settings: showcase.Settings,
+    judge: i64,
+    /// The last answer: `status\ncontent-type\nheader-bytes\n`, the header lines, and the body; or
+    /// the JSON `rb_changes` wrote.
+    answer: Vec<u8>,
+    /// Whether the last request may have changed the database.
+    changed: bool,
+    /// Whether `rb_open` loaded the data.
+    loaded: bool,
+}
+
+priv const DATABASE: str = "/event.sqlite3"
+
+/// No live updates: there is nobody else in this browser to send them to.
+layer NoCable: red.Cable {
+    fn sign(topic: str) -> str { topic.clone() }
+    fn protocol() -> red.CableProtocol { .TurboCable }
+    fn broadcast(topic: str, message: str) { let _ = topic.len() + message.len() }
+    fn adopt(move conn: http.DetachedConn) { let _ = conn.into_raw() }
+}
+
+/// The time the host passes in with each request.
+layer HostClock(ns: u64): std.sys.Clock {
+    fn now() -> u64 { ns }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: ns.to_i64() } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { let _ = t; 0 }
+    fn sleep(d: std.time.Duration) { let _ = d }
+}
+
+priv fn text(b: [u8]) -> str { std.bytes.to_str(b) ?? "" }
+
+priv fn settings_of(config: [u8], head: [u8]) -> showcase.Settings {
+    let vars: Vec<(str, str)> = []
+    for line in text(config).split("\n") {
+        let i = line.find("=") ?? continue
+        vars.push((line[0..i].clone(), line[i + 1..line.len()].clone()))
+    }
+    if head.len > 0u64 { vars.push(("SHOWCASE_HEAD", text(head))) }
+    showcase.Settings.from_vars(vars, "event")
+}
+
+/// Loads `data`, the JSON `GET /offline/{judge}/data` answers, for `judge`, with `config`:
+/// `NAME=value` lines naming what the server reads from its environment (`RAILS_APP_DB`,
+/// `SHOWCASE_LOGO`, `RAILS_LOCALE`, `RAILS_STORAGE`, `RAILS_RELATIVE_URL_ROOT`, `RAILS_APP_SCOPE`,
+/// `RED_BALLROOM_COMPARE`), and `head`, what goes in each page's `<head>`. Returns a handle, or 0
+/// for none; if the data couldn't be loaded, `rb_loaded` says so and `rb_read` gives the reason.
+@export("rb_open")
+pub fn rb_open(data: [u8], config: [u8], head: [u8], judge: u32, now_ns: u64) -> u64 {
+    let settings = settings_of(config, head)
+    let volume = std.sys.MemoryVolume.new()
+    let parsed: Option<std.json.Value> = try std.json.Value.parse_bytes(data)
+    let failure: str = provide { HostClock(now_ns), std.sys.MemFs(), std.sys.Stdio.Null } {
+        std.sys.VolumeSwap.swap(mut volume)
+        let outcome: str = match parsed {
+            .None => "the data isn't JSON",
+            .Some(v) => {
+                let step = ""
+                match try { provide { sql.sqlite.Open(DATABASE, .{}) } { showcase.load_offline_data(v, judge.to_i64(), mut step)? } } {
+                    .Ok(_) => "",
+                    .Err(e) => "couldn't load the data: $e, at: $step",
+                }
+            },
+        }
+        std.sys.VolumeSwap.swap(mut volume)
+        outcome
+    }
+    let answer = std.bytes.Bytes.new()
+    answer.push_str(failure)
+    match std.hot.try_box_new<State>(State { volume, settings, judge: judge.to_i64(), answer: answer.into_vec(), changed: false, loaded: failure == "" }) {
+        .Ok(handle) => handle,
+        .Err(s) => {
+            let State { volume, .. } = move s
+            volume.close()
+            0u64
+        },
+    }
+}
+
+/// 1 if `rb_open` loaded the data, else 0.
+@export("rb_loaded")
+pub fn rb_loaded(handle: u64) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    let n = if s.loaded { 1u32 } else { 0u32 }
+    std.hot.box_put<State>(handle, move s)
+    n
+}
+
+@export("rb_close")
+pub fn rb_close(handle: u64) -> bool {
+    let .Some(s) = std.hot.try_box_into_inner<State>(handle) else { return false }
+    let State { volume, .. } = move s
+    volume.close()
+    true
+}
+
+priv fn method_of(m: u32) -> http.Method {
+    match m { 1u32 => .Post, 2u32 => .Put, 3u32 => .Delete, 4u32 => .Patch, 5u32 => .Head, _ => .Get }
+}
+
+/// Answers one request: `method` 0 GET, 1 POST, 2 PUT, 3 DELETE, 4 PATCH, 5 HEAD; `headers` as
+/// CRLF-ended lines. Returns the length of the answer `rb_read` copies, or 0 for a bad handle.
+@export("rb_request")
+pub fn rb_request(handle: u64, now_ns: u64, method: u32, target: [u8], headers: [u8], body: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    let out = std.bytes.Bytes.new()
+    let changed: bool = provide { HostClock(now_ns), std.sys.MemFs(), std.sys.Stdio.Null } {
+        std.sys.VolumeSwap.swap(mut s.volume)
+        let result: bool = try {
+            provide { sql.sqlite.Open(DATABASE, .{}), NoCable, showcase.Showcase(s.settings), red.App } {
+                let r = http.call(method_of(method), text(target), text(headers), text(body))
+                out.push_str("${r.status}\n${r.content_type}\n${r.headers.len()}\n")
+                out.push_str(r.headers)
+                out.push_bytes(r.body.as_bytes())
+                method != 0u32 || sql.sqlite.Sqlite.changes()? != 0
+            }
+        } catch {
+            e => {
+                out.clear()
+                out.push_str("500\ntext/plain\n0\nRed Ballroom couldn't open the database: $e")
+                false
+            }
+        }
+        std.sys.VolumeSwap.swap(mut s.volume)
+        result
+    }
+    s.changed = changed
+    s.answer = out.into_vec()
+    let n = s.answer.len().to_u32()
+    std.hot.box_put<State>(handle, move s)
+    n
+}
+
+/// 1 if the last request may have changed the database, else 0.
+@export("rb_changed")
+pub fn rb_changed(handle: u64) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    let n = if s.changed { 1u32 } else { 0u32 }
+    std.hot.box_put<State>(handle, move s)
+    n
+}
+
+/// What the judge has changed since the data was loaded, as JSON (`showcase.offline_changes`), for
+/// `rb_read`. Returns its length, or 0 for a bad handle or a failure.
+@export("rb_changes")
+pub fn rb_changes(handle: u64, now_ns: u64) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    let judge = s.judge
+    let json: Option<str> = provide { HostClock(now_ns), std.sys.MemFs(), std.sys.Stdio.Null } {
+        std.sys.VolumeSwap.swap(mut s.volume)
+        let r: Option<str> = try { provide { sql.sqlite.Open(DATABASE, .{}) } { showcase.offline_changes(judge)? } }
+        std.sys.VolumeSwap.swap(mut s.volume)
+        r
+    }
+    let .Some(text) = json else {
+        std.hot.box_put<State>(handle, move s)
+        return 0u32
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    s.answer = out.into_vec()
+    let n = s.answer.len().to_u32()
+    std.hot.box_put<State>(handle, move s)
+    n
+}
+
+/// Applies `changes`, as `rb_changes` wrote them, after loading fresh data: 1 if it worked.
+@export("rb_apply")
+pub fn rb_apply(handle: u64, now_ns: u64, changes: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    let judge = s.judge
+    let parsed: Option<std.json.Value> = try std.json.Value.parse_bytes(changes)
+    let ok: bool = provide { HostClock(now_ns), std.sys.MemFs(), std.sys.Stdio.Null } {
+        std.sys.VolumeSwap.swap(mut s.volume)
+        let r: bool = match parsed {
+            .None => false,
+            .Some(v) => match try { provide { sql.sqlite.Open(DATABASE, .{}) } { showcase.apply_offline_changes(judge, v, red.db_now())? } } {
+                .Ok(_) => true,
+                .Err(_) => false,
+            },
+        }
+        std.sys.VolumeSwap.swap(mut s.volume)
+        r
+    }
+    std.hot.box_put<State>(handle, move s)
+    if ok { 1u32 } else { 0u32 }
+}
+
+/// The length of the last answer, or of the reason `rb_open` couldn't load the data.
+@export("rb_answer_len")
+pub fn rb_answer_len(handle: u64) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    let n = s.answer.len().to_u32()
+    std.hot.box_put<State>(handle, move s)
+    n
+}
+
+/// Copies the last answer into `out`.
+@export("rb_read")
+pub fn rb_read(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let n = out.len
+    copy(s.answer.view_of(), mut out[0u64..n])
+}
+
+priv fn copy(from: [u8], mut out: [u8]) -> u32 {
+    let n = if from.len < out.len { from.len } else { out.len }
+    for i in 0u64..n { out[i] = from[i] }
+    n.to_u32()
+}

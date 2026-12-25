@@ -134,6 +134,101 @@ browsers (status 426).
 
 Not planned: admin pages, login (Navigator handles it in production), PDFs, spreadsheets and uploads.
 
+## In the browser, with or without a network
+
+Step 4 asks whether the same code can serve the judges online and offline. It can: the whole app
+(routes, queries and views) compiles to WebAssembly unchanged and runs in a service worker, so a
+judge's pages are drawn in the browser whether or not there's a network.
+
+The first version, on the `offline` branch, copied the event's whole database into the browser as
+bytes and queued each change for the server. It matched Rails across every comparison, but it needs
+an addition to Blood ([blood#5372](https://github.com/anomalyco/blood/issues/5372)), it gives every
+judge every table (invoices included), and replaying a queue is only safe if every request can be
+sent twice. This branch keeps the app and the worker and changes what moves between them.
+
+**The design.**
+
+- **Down: the tables judging needs, as JSON.** `GET /offline/{judge}/data` returns the schema and
+  the rows of those tables, ids included, and nothing else: no payments, packages, questions or
+  answers. Within those tables, contact details, prices, packages, invoices and seating stay on
+  the server too (any column named `email`, `payment_due` or `table_id`, or with `cost`,
+  `package` or `invoice` in its name); the judges' pages read none of them. The worker opens an empty `sql.sqlite.Memory` database, runs the schema, and inserts the
+  rows. Nothing in it needs more than the Blood release.
+- **Local state: the server's JSON plus the judge's changes.** IndexedDB keeps the JSON as it came
+  and, after any request that changed something, the judge's changes: every score of theirs that
+  differs from the JSON, as its final values, and every one they cleared. A cold start (the browser
+  stops an idle worker after about 30 seconds) loads the JSON and applies the changes again. There
+  is no queue and nothing to replay.
+- **Up: the changes, not the requests.** On reconnecting, the worker posts its changes to
+  `POST /offline/{judge}/changes`. A score that came from the server is named by its id; a new one
+  by judge, heat, slot and student, matching the first such score as Rails does (16 of 757
+  databases have duplicates). Values are set, not toggled, so posting the same changes twice is
+  harmless. Scores the judge didn't touch are left alone, so staff corrections and judge
+  assignments made on the server survive. Each change carries the `updated_at` the judge started
+  from, and the server reports the scores someone else changed in the meantime to something other
+  than the judge's values. Then the worker downloads fresh JSON and applies whatever the judge
+  changed while that was happening.
+- **Uploads are checked whole before anything is written.** The judge must be a person; every
+  score names all of its seven values, each an integer or a string as its column is, or null; a
+  category score names its student. Otherwise the answer is 422 with the reason, and nothing
+  changes. The live-scores pages hear about an upload only if a score saved or deleted had a
+  value, as Rails' callbacks do.
+- **One format, both ways.** The changes the worker keeps are the changes it posts, and the same
+  Blood function applies them: in the worker after a cold start, on the server after an upload.
+- **The judge's own settings ride along.** The heat list's sort order and assignment display are
+  columns of the judge's row, and go up the same way. Starting a heat is the emcee's, and still
+  goes to the server.
+
+The pieces:
+
+- `worker/worker.blood`: `rb_open` loads the JSON, `rb_request` answers a request with `http.call`
+  (no socket), `rb_changes` hands back the judge's changes and `rb_apply` applies them.
+- `worker/js/red-ballroom.mjs` wraps those exports; `worker/js/sw.js` is the service worker.
+- `src/offline.blood`: `GET /offline/{judge}` installs the worker and opens the heat list;
+  `GET /offline/config`, `GET /offline/{judge}/data` and `POST /offline/{judge}/changes` are what
+  the worker talks to.
+- Showcase has the same two routes, in `app/controllers/offline_controller.rb`, with tests.
+  `bin/compare-offline` (driving Rails through `bin/rails-offline`) compares them with this app's:
+  the download as JSON; the same changes posted twice and then with keys they don't need; 17
+  uploads that must be refused, each for a different reason; and the scores and judges tables
+  afterwards, row by row.
+
+```sh
+worker/build                     # builds the WebAssembly and copies it, with the JS, into public/
+blood build --dev showcase.main -o bin/showcase
+DATABASE=~/git/showcase/db/2025-boston-april.sqlite3 bin/showcase   # then open /offline/<judge id>
+```
+
+**Status.** Working, and matching Rails. `worker/bin/showcase-wasm` answers from the WebAssembly
+build, loaded from the native server's JSON, and posts the changes back after each request, so
+every comparison against Rails also exercises the download, the changes and the upload. On the
+103 events dated from October 2026 on:
+
+| Comparison, through the WebAssembly | Databases matched | Compared |
+|---|---|---|
+| `compare-pages` | 103 of 103 | 5,081 responses |
+| `compare-json` | 103 of 103 | 705 responses |
+| `compare-writes` | 62 of 62 | 1,546 requests |
+| `compare-finals` | 3 of 3 | 348 pages, 1,472 scores written or removed |
+
+`bin/compare-offline`, native against Rails, over every event database: 465 of 465 matched, with
+465 downloads and 9,300 uploads compared; Rails refuses 8 more as an old schema. A headless Chrome
+test installs the worker, scores with the server stopped, stops the service worker, finds the
+scores still there after a reload, and sees them on the server once it's back.
+
+The largest event (22,189 rows, 45 indexes) downloads as 2.26 MB of JSON and loads into the
+worker in 335 to 430 ms; without its indexes, 242 ms.
+
+One difference is expected. A score that exists in the browser only between two uploads (made
+and removed again, as one batch request can do) uses up an id there and in Rails, but the
+upload, being final values, never mentions it. So the next new score can get an id one lower than
+Rails would give it. Every score that exists has the same id in the browser and on the server.
+Over every database, this showed up only in showcase's development database.
+
+**Not done.** No live updates in the browser while offline. The JSON is every judge's view of the
+event, not yet one judge's. Copying the database as bytes would make a cold start faster; once
+blood#5372 lands, that is worth measuring against this.
+
 ## Run it
 
 ```sh
