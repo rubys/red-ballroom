@@ -3,7 +3,8 @@
 #
 #   rails-json SHOWCASE_DIR DATABASE OUT.json PATH...
 #
-# OUT.json maps each path to its status and body. The database is only read.
+# OUT.json maps each path to its status and body. The database is only read. ACCEPT overrides
+# the Accept header, application/json, so it can render pages too.
 # (No `require` before Rails boots: it would load gems ahead of showcase's Gemfile.)
 
 showcase, database, out, *paths = ARGV
@@ -24,7 +25,7 @@ responses = paths.to_h do |path|
   code, _headers, body = begin
     Rails.application.routes.call(
       'PATH_INFO' => path_info, 'REQUEST_METHOD' => 'GET', 'QUERY_STRING' => query || '',
-      'HTTP_ACCEPT' => 'application/json', 'HTTP_HOST' => HOST
+      'HTTP_ACCEPT' => ENV.fetch('ACCEPT', 'application/json'), 'HTTP_HOST' => HOST
     )
   rescue ActiveRecord::RecordNotFound
     [404, {}, ['']]

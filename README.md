@@ -81,8 +81,23 @@ In a browser (headless Chrome), a judge enters a mark online, then another offli
 waits in the app, which says "Offline - score queued", until the connection returns and it is
 uploaded. Rails and this app behave the same, step for step.
 
-Not yet: the judge's preferences (sort order, present, show assignments) and the heat list's QR
-code.
+The judges' online pages, which don't need the app's JavaScript, are next. The heat list is done:
+
+| Route | In showcase |
+|---|---|
+| `GET /scores/:judge/heatlist` | `scores#heatlist`: the heats a judge scores, with links to each, grey once scored or not this judge's, red where couples aren't assigned |
+| `POST /scores/:judge/sort` | `scores#sort`: the judge's sort order, back number or level |
+| `POST /people/:id/show_assignments` | `people#show_assignments`: whether the judge's own couples come first, alone or in sort order |
+
+`bin/compare-pages` compares the heat list for every judge in every database, plain and in the
+emcee, recordings and cards styles. Of 766 databases, Rails can render 642, and all of them match:
+5,928 pages (the run found two differences, both now fixed). `bin/compare-settings` posts the two
+settings as the forms send them, for a judge, a person without a judges row and one who doesn't
+exist, and compares the redirects and the judges tables: all 50 events in a sample match, 784
+requests. In a browser the radio buttons submit themselves through Turbo, as in showcase.
+
+Not yet: the heat list's QR code, which needs a QR encoder, and the warning showcase gives old
+browsers (status 426).
 
 `bin/survey` counts which features each database uses.
 
@@ -180,3 +195,5 @@ to Blood Red, then put its commit back in `rev` and run `blood pkg lock`.
 
 - `start_heat` broadcasts before it returns, where Rails queues a job.
 - Changes are protected by the browser's `Sec-Fetch-Site` header, not form tokens.
+- Full URLs, in the heat list's QR code title and its redirects, always say `http://`; Rails uses
+  the request's scheme.

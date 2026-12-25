@@ -375,3 +375,120 @@ pub fn spa_page(s: Settings, judge: i64, heat: Option<str>, style: str) -> http.
     </html>
     """
 }
+
+/// `scores/heatlist.html.erb`.
+pub fn heatlist_page(s: Settings, p: Heatlist) -> http.SafeHtml {
+    let style = p.style ?? ""
+    let help_class = if p.open_help { "info-box block" } else { "info-box" }
+    let help = if style == "recordings" {
+        html"<li>Students can later visit the studio, scan a QRCode, and hear these comments for themselves."
+    } else {
+        html"""
+        <li>While entering comments, the input area will have a <span class="bg-yellow-200 p-1">yellow</span> background until
+        the data is sent to the server.  Pressing ESC, tabbing to the next field, clicking outside the box,
+        or waiting 10 seconds will cause the data to be sent and the yellow background removed.
+        <li>Even if you are planning on having judges enter scores in realtime during the application, it is best to print out paper copies in case of application or network failures.
+        """
+    }
+    let unassigned_help = if p.unassigned.len() > 0 {
+        html"<li class=\"text-red-600\">Heats with unassigned couples are shown in red. This may be because scores were entered before assigning heats to judges. If the event hasn't started yet, remove the scores, reset assignments, and reassign judges."
+    } else { html.empty() }
+    let qrcode = "${s.base}/scores/${p.judge}/heatlist/qrcode${if style != "" { "?style=$style" } else { "" }}"
+    let settings = if style == "emcee" { html.empty() } else {
+        let sort = p.sort ?? ""
+        let back = if p.sort is .None || sort == "back" { " checked" } else { "" }
+        let level = if sort == "level" { " checked" } else { "" }
+        let assignments = if p.assign {
+            let first = if p.show == "" || p.show == "first" { " checked" } else { "" }
+            let only = if p.show == "only" { " checked" } else { "" }
+            let mixed = if p.show == "mixed" { " checked" } else { "" }
+            html"""
+            <h2 class="mt-12 font-bold text-2xl">Show assignments</h2>
+            <form method="post" data-controller="auto-submit" action="${s.base}/people/${p.judge}/show_assignments">
+              <input type="hidden" name="style" value="$style">
+              <input type="hidden" name="sort" value="$sort">
+              <div>
+                <input type="radio" name="show" value="first"${http.SafeHtml.raw_trusted(first)}>
+                <span>First</span>
+              </div>
+              <div>
+                <input type="radio" name="show" value="only"${http.SafeHtml.raw_trusted(only)}>
+                <span>Only</span>
+              </div>
+              <div>
+                <input type="radio" name="show" value="mixed"${http.SafeHtml.raw_trusted(mixed)}>
+                <span>In Sort Order</span>
+              </div>
+            </form>
+            """
+        } else { html.empty() }
+        html"""
+        <h2 class="mt-12 font-bold text-2xl">Sort order</h2>
+        <form method="post" data-controller="auto-submit" action="${s.base}/scores/${p.judge}/sort">
+          <input type="hidden" name="style" value="$style">
+          <input type="hidden" name="show" value="${p.show}">
+          <div>
+            <input type="radio" name="sort" value="back"${http.SafeHtml.raw_trusted(back)}>
+            <span>Back Number</span>
+          </div>
+          <div>
+            <input type="radio" name="sort" value="level"${http.SafeHtml.raw_trusted(level)}>
+            <span>Level</span>
+          </div>
+        </form>
+        $assignments
+        """
+    }
+    let unassigned = if p.unassigned.len() > 0 {
+        let numbers = p.unassigned.clone()
+        numbers.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        html"<p class=\"mt-4 text-red-500\">Unassigned couples in heats: ${std.text.join(numbers.map({ n => heat_number(n) }), ", ")}</p>"
+    } else { html.empty() }
+    let rows: Vec<http.SafeHtml> = []
+    for line in p.lines {
+        if line.heading {
+            rows.push(html"""
+            <tr class="text-${line.color}">
+              <td colspan="2" class="py-4 text-xl">${line.text}</td>
+            </tr>
+            """)
+        } else {
+            let star = if line.star { html"<span class=\"text-black\">*</span>" } else { html.empty() }
+            rows.push(html"""
+            <tr id="heat_${line.heat_id}" class="text-${line.color}">
+              <td><a href="${line.link}">${heat_number(line.number)}</a>
+              <td><a href="${line.link}">${line.text}</a>
+              $star
+            </tr>
+            """)
+        }
+    }
+    let body = html"""
+    <div class="mx-auto w-full md:w-2/3">
+      <div data-controller="info-box">
+      <div class="info-button">&#x24D8;</div>
+      <ul class="$help_class">
+        <li>Be sure to do a dry run before the event.
+        $help
+        $unassigned_help
+      </ul>
+      </div>
+
+      <h1 class="font-bold text-4xl"><a href="${s.base}/people/${p.judge}">${p.name}</a></h1>
+
+      <div class="float-right w-60" title="${p.url}">
+      <img src="$qrcode" alt="QR Code" class="w-full">
+      $settings
+      </div>
+
+      $unassigned
+
+      <table>
+        <tbody>
+          $rows
+        </tbody>
+      </table>
+    </div>
+    """
+    layout(s, "container mx-auto mt-28 px-5 flex", body)
+}

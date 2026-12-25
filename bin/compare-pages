@@ -1,0 +1,123 @@
+#!/usr/bin/env ruby
+# Compares the judges' pages as Rails and as this app draw them, for every judge in each of many
+# event databases: the heat list in each style that changes it.
+#
+#   bin/compare-pages [--out DIR] DATABASE...
+#
+# Each database is copied first. Rails renders the pages in-process (bin/rails-json, asking for
+# HTML), then this app is started on the same copy and asked for the same paths. The bodies are
+# compared after normalizing whitespace, as bin/compare does.
+#
+# SHOWCASE names the showcase checkout (~/git/showcase); BLOOD_SHOWCASE this app's binary.
+require 'json'
+require 'net/http'
+require 'fileutils'
+require 'optparse'
+require 'socket'
+require 'tmpdir'
+
+here = File.expand_path('..', __dir__)
+showcase = ENV.fetch('SHOWCASE', File.expand_path('~/git/showcase'))
+binary = ENV.fetch('BLOOD_SHOWCASE', File.join(here, 'bin', 'showcase'))
+out = File.join(Dir.tmpdir, 'showcase-compare-pages')
+OptionParser.new { |o| o.on('--out DIR') { |d| out = d } }.parse!
+abort "usage: bin/compare-pages [--out DIR] DATABASE..." if ARGV.empty?
+abort "build it first: blood build --dev showcase.main -o #{binary}" unless File.executable?(binary)
+work = File.join(out, 'work')
+FileUtils.mkdir_p(work)
+
+def sql(db, query)
+  IO.popen(['sqlite3', db, query], &:read).split("\n")
+end
+
+STYLES = ['', '?style=emcee', '?style=recordings', '?style=cards']
+
+# Every judge, and one who doesn't exist.
+def paths_for(db)
+  judges = sql(db, "SELECT id FROM people WHERE type = 'Judge' ORDER BY id") + ['999999']
+  judges.flat_map { |j| STYLES.map { |style| "/scores/#{j}/heatlist#{style}" } }
+end
+
+def normalize(html)
+  body = html[%r{<body.*</body>}m] or return 'no <body>'
+  body.gsub('&#x27;', '&#39;').gsub(/\s+/, ' ').gsub(/\s*(<|>)\s*/, '\\1')
+end
+
+def free_port
+  s = TCPServer.new('127.0.0.1', 0)
+  s.addr[1].tap { s.close }
+end
+
+totals = Hash.new(0)
+started = Time.now
+ARGV.each_with_index do |original, index|
+  name = File.basename(original, '.sqlite3')
+  next if name == 'index'
+  db = File.join(work, "#{name}.sqlite3")
+  FileUtils.cp(original, db)
+  FileUtils.rm_f(["#{db}-wal", "#{db}-shm"])
+  paths = paths_for(db)
+
+  rails_json = File.join(work, "#{name}.rails.json")
+  ok = system({ 'ACCEPT' => 'text/html' }, File.join(__dir__, 'rails-json'), showcase, db, rails_json, *paths,
+    chdir: showcase, out: File::NULL, err: File.join(work, "#{name}.rails.log"))
+  unless ok && File.exist?(rails_json)
+    totals['rails failed'] += 1
+    puts "#{name}: Rails failed (#{File.join(work, "#{name}.rails.log")})"
+    next
+  end
+  rails = JSON.parse(File.read(rails_json))
+  # Navigator gives each event its locale in RAILS_LOCALE; Rails in development looks it up.
+  page = rails.values.find { |r| r['status'] == 200 }
+  locale = page.to_h['body'].to_s[/data-locale="([^"]+)"/, 1].to_s.tr('-', '_')
+
+  port = free_port
+  dir = Dir.mktmpdir('showcase-run')
+  pid = spawn({ 'DATABASE' => db, 'PORT' => port.to_s, 'RAILS_APP_DB' => name, 'SHOWCASE_HEAD' => '/nonexistent', 'RAILS_LOCALE' => locale },
+    binary, chdir: dir, out: File::NULL, err: File.join(work, "#{name}.blood.log"))
+  50.times { break if (TCPSocket.new('127.0.0.1', port).close rescue nil) || false; sleep 0.05 }
+
+  failures = []
+  begin
+    rails.each do |path, response|
+      totals['responses'] += 1
+      res = Net::HTTP.start('127.0.0.1', port, read_timeout: 120) do |http|
+        http.get(path, 'Host' => 'showcase.test', 'Accept' => 'text/html')
+      end
+      if res.code.to_i != response['status']
+        failures << [path, "status #{res.code} vs Rails #{response['status']}"]
+        next
+      end
+      next unless response['status'] == 200
+      theirs = normalize(response['body'])
+      mine = normalize(res.body.force_encoding('utf-8'))
+      next if mine == theirs
+      stem = File.join(out, "#{name}-#{path.tr('/?=', '__-')}")
+      File.write("#{stem}.rails.html", theirs.gsub('><', ">\n<"))
+      File.write("#{stem}.blood.html", mine.gsub('><', ">\n<"))
+      failures << [path, "differs: diff #{stem}.rails.html #{stem}.blood.html"]
+    end
+  rescue => e
+    failures << ['-', "#{e.class}: #{e.message}"]
+  ensure
+    Process.kill('TERM', pid) rescue nil
+    Process.wait(pid) rescue nil
+    FileUtils.rm_rf(dir)
+  end
+
+  totals['databases'] += 1
+  if failures.empty?
+    totals['matched'] += 1
+    FileUtils.rm_f([db, rails_json, "#{db}-wal", "#{db}-shm"])
+  else
+    totals['mismatched'] += 1
+    puts "#{name}: #{failures.length} problem(s)"
+    failures.first(3).each { |path, what| puts "  #{path}: #{what}" }
+  end
+  if (index + 1) % 25 == 0
+    puts "-- #{index + 1}/#{ARGV.length} databases, #{totals['responses']} responses, #{(Time.now - started).round}s"
+  end
+end
+puts "databases: #{totals['databases']}, matched: #{totals['matched']}, mismatched: #{totals['mismatched']}, " \
+  "Rails failed: #{totals['rails failed']}, responses compared: #{totals['responses']}, #{(Time.now - started).round}s"
+exit(totals['mismatched'].zero? && totals['rails failed'].zero? ? 0 : 1)

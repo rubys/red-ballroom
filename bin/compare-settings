@@ -1,0 +1,130 @@
+#!/usr/bin/env ruby
+# Compares the judges' heat list settings in Rails and in this app, for many event databases:
+# POST /scores/:judge/sort and POST /people/:id/show_assignments, as the heat list's forms send them.
+#
+#   bin/compare-settings [--out DIR] DATABASE...
+#
+# Each database is copied twice. For a judge with a judges row, a person without one and a person
+# who doesn't exist, a sequence of form posts changes, repeats and clears each setting, with the
+# styles the redirect keeps or drops. Rails posts them in order to one copy (bin/rails-post), this
+# app to the other; then the statuses and redirects are compared, and the judges tables row by
+# row, with each timestamp only as changed or not.
+#
+# SHOWCASE names the showcase checkout (~/git/showcase); BLOOD_SHOWCASE this app's binary.
+require 'json'
+require 'net/http'
+require 'fileutils'
+require 'optparse'
+require 'socket'
+require 'tmpdir'
+require 'uri'
+
+here = File.expand_path('..', __dir__)
+showcase = ENV.fetch('SHOWCASE', File.expand_path('~/git/showcase'))
+binary = ENV.fetch('BLOOD_SHOWCASE', File.join(here, 'bin', 'showcase'))
+out = File.join(Dir.tmpdir, 'showcase-compare-settings')
+OptionParser.new { |o| o.on('--out DIR') { |d| out = d } }.parse!
+abort "usage: bin/compare-settings [--out DIR] DATABASE..." if ARGV.empty?
+work = File.join(out, 'work')
+FileUtils.mkdir_p(work)
+
+def sql(db, query)
+  text = IO.popen(['sqlite3', '-json', db, query], &:read)
+  text.strip.empty? ? [] : JSON.parse(text).map { |row| row.values.map(&:to_s) }
+end
+
+FORM = 'application/x-www-form-urlencoded'
+
+def requests_for(db)
+  with_row = sql(db, "SELECT person_id FROM judges WHERE person_id > 0 ORDER BY id LIMIT 1").flatten.first
+  without = sql(db, "SELECT id FROM people WHERE id > 0 AND id NOT IN (SELECT person_id FROM judges) ORDER BY id LIMIT 1").flatten.first
+  people = [with_row, without, '999999'].compact
+  people.flat_map do |id|
+    sort = ->(sort, style) { ["/scores/#{id}/sort", URI.encode_www_form(style: style, show: 'first', sort: sort), FORM] }
+    show = ->(show, style) { ["/people/#{id}/show_assignments", URI.encode_www_form(style: style, sort: 'back', show: show), FORM] }
+    [sort['level', ''], sort['level', 'radio'], sort['back', 'cards'], sort['', 'emcee'],
+     show['only', ''], show['only', 'recordings'], show['mixed', 'a b&c'], show['first', 'radio']]
+  end
+end
+
+def free_port
+  s = TCPServer.new('127.0.0.1', 0)
+  s.addr[1].tap { s.close }
+end
+
+# The judges table, with each timestamp only as whether it moved from the original's.
+def judges(db, original)
+  before = sql(original, "SELECT id, created_at, updated_at FROM judges").to_h { |id, c, u| [id, [c, u]] }
+  sql(db, "SELECT id, person_id, sort, show_assignments, created_at, updated_at FROM judges ORDER BY id").map do |row|
+    id, person, sort, show, created, updated = row
+    was = before[id]
+    [id, person, sort, show, was ? created == was[0] : 'new', was ? updated == was[1] : 'new']
+  end
+end
+
+totals = Hash.new(0)
+started = Time.now
+ARGV.each do |original|
+  name = File.basename(original, '.sqlite3')
+  next if name == 'index'
+  rails_db = File.join(work, "#{name}.rails.sqlite3")
+  blood_db = File.join(work, "#{name}.blood.sqlite3")
+  [rails_db, blood_db].each { |db| FileUtils.cp(original, db); FileUtils.rm_f(["#{db}-wal", "#{db}-shm"]) }
+  requests = requests_for(original)
+  req_file = File.join(work, "#{name}.requests.json")
+  File.write(req_file, JSON.generate(requests))
+
+  rails_json = File.join(work, "#{name}.rails.json")
+  ok = system(File.join(__dir__, 'rails-post'), showcase, rails_db, rails_json, req_file,
+    chdir: showcase, out: File::NULL, err: File.join(work, "#{name}.rails.log"))
+  unless ok && File.exist?(rails_json)
+    totals['rails failed'] += 1
+    puts "#{name}: Rails failed (#{File.join(work, "#{name}.rails.log")})"
+    next
+  end
+  rails = JSON.parse(File.read(rails_json))
+
+  port = free_port
+  dir = Dir.mktmpdir('showcase-run')
+  pid = spawn({ 'DATABASE' => blood_db, 'PORT' => port.to_s, 'RAILS_APP_DB' => name, 'SHOWCASE_HEAD' => '/nonexistent' },
+    binary, chdir: dir, out: File::NULL, err: File.join(work, "#{name}.blood.log"))
+  50.times { break if (TCPSocket.new('127.0.0.1', port).close rescue nil) || false; sleep 0.05 }
+
+  failures = []
+  begin
+    requests.each_with_index do |(path, body, type), i|
+      totals['requests'] += 1
+      res = Net::HTTP.start('127.0.0.1', port) do |http|
+        http.post(path, body, 'Content-Type' => type, 'Host' => 'showcase.test', 'Sec-Fetch-Site' => 'same-origin')
+      end
+      theirs = rails[i]
+      if res.code.to_i != theirs['status']
+        failures << [path, body, "status #{res.code} vs Rails #{theirs['status']}"]
+      elsif res['location'] != theirs['location']
+        failures << [path, body, "Location #{res['location'].inspect} vs Rails #{theirs['location'].inspect}"]
+      end
+    end
+  rescue => e
+    failures << ['-', '-', "#{e.class}: #{e.message}"]
+  ensure
+    Process.kill('TERM', pid) rescue nil
+    Process.wait(pid) rescue nil
+    FileUtils.rm_rf(dir)
+  end
+  a = judges(rails_db, original)
+  b = judges(blood_db, original)
+  failures << ['judges', '', "Rails #{(a - b).first(2).inspect}, Blood #{(b - a).first(2).inspect}"] if a != b
+
+  totals['databases'] += 1
+  if failures.empty?
+    totals['matched'] += 1
+    FileUtils.rm_f([rails_db, blood_db, rails_json, req_file])
+  else
+    totals['mismatched'] += 1
+    puts "#{name}: #{failures.length} problem(s)"
+    failures.first(3).each { |path, body, what| puts "  #{path} #{body}: #{what}" }
+  end
+end
+puts "databases: #{totals['databases']}, matched: #{totals['matched']}, mismatched: #{totals['mismatched']}, " \
+  "Rails failed: #{totals['rails failed']}, requests: #{totals['requests']}, #{(Time.now - started).round}s"
+exit(totals['mismatched'].zero? && totals['rails failed'].zero? ? 0 : 1)

@@ -1,9 +1,10 @@
 #!/usr/bin/env ruby
-# Posts JSON bodies to showcase's Rails app, in-process.
+# Posts JSON (or form) bodies to showcase's Rails app, in-process.
 #
 #   rails-post SHOWCASE_DIR DATABASE OUT.json REQUESTS.json
 #
-# REQUESTS.json is a list of [path, body]; OUT.json lists each response's status and body. The
+# REQUESTS.json is a list of [path, body] or [path, body, content type]; OUT.json lists each
+# response's status, body and Location. The
 # database is changed. (No `require` before Rails boots: it would load gems ahead of showcase's
 # Gemfile.)
 
@@ -16,19 +17,24 @@ require File.expand_path('config/environment', showcase)
 ActiveRecord::Base.logger = nil
 require_relative 'stable-sort'
 
-responses = JSON.parse(File.read(requests)).map do |path, body|
-  code, _headers, rack_body = begin
+responses = JSON.parse(File.read(requests)).map do |path, body, type|
+  code, headers, rack_body = begin
     Rails.application.routes.call(
       'PATH_INFO' => path, 'REQUEST_METHOD' => 'POST', 'QUERY_STRING' => '',
-      'CONTENT_TYPE' => 'application/json', 'CONTENT_LENGTH' => body.bytesize.to_s,
+      'CONTENT_TYPE' => type || 'application/json', 'CONTENT_LENGTH' => body.bytesize.to_s,
       'rack.input' => StringIO.new(body), 'HTTP_ACCEPT' => 'application/json', 'HTTP_HOST' => 'showcase.test'
     )
   rescue ActiveRecord::RecordNotFound
     [404, {}, ['']]
+  # As the full middleware stack answers them.
+  rescue ActiveRecord::RecordInvalid
+    [422, {}, ['']]
+  rescue ActiveRecord::StatementInvalid
+    [500, {}, ['']]
   end
   text = +''
   rack_body.each { |part| text << part }
   rack_body.close if rack_body.respond_to?(:close)
-  { 'status' => code, 'body' => text.force_encoding('utf-8') }
+  { 'status' => code, 'body' => text.force_encoding('utf-8'), 'location' => headers['location'] }
 end
 File.write(out, JSON.generate(responses))

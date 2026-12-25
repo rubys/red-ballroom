@@ -1,0 +1,268 @@
+/// `GET /scores/:judge/heatlist`, `scores#heatlist`: the heats a judge scores, with links to each,
+/// and the judge's sort and assignment settings, which `POST /scores/:judge/sort` and
+/// `POST /people/:id/show_assignments` change.
+///
+/// The queries fill a [[Heatlist]]; [[heatlist_page]] draws it and reads nothing else.
+namespace showcase
+
+// ---- what the page shows ------------------------------------------------------------------------
+
+pub struct Heatlist {
+    pub judge: i64,
+    pub name: str,
+    /// `params[:style]`, `.None` when absent or empty.
+    pub style: Option<str>,
+    /// `Person#sort_order`: `back` without a judges row, its `sort` (perhaps none) with one.
+    pub sort: Option<str>,
+    pub show: str,
+    /// The event assigns couples to judges, there is more than one judge, and this isn't the emcee.
+    pub assign: bool,
+    /// Nothing scored yet, so the help is open.
+    pub open_help: bool,
+    pub unassigned: Vec<f64>,
+    pub lines: Vec<HeatlistLine>,
+    /// The page's own address, with the host, for the QR code's `title`.
+    pub url: str,
+}
+
+/// A category heading (`heading`), or a heat.
+pub struct HeatlistLine {
+    pub heading: bool,
+    pub text: str,
+    /// `red-500`, `slate-400` or `black`.
+    pub color: str,
+    pub heat_id: i64,
+    pub number: f64,
+    pub link: str,
+    /// Scored, but something in it is still missing.
+    pub star: bool,
+}
+
+// ---- rows ---------------------------------------------------------------------------------------
+
+@derive(sql.Row, Eq, Show)
+priv struct HeatlistJudge {
+    name: Option<str>,
+    row_id: Option<i64>,
+    sort: Option<str>,
+    show: Option<str>,
+    review: Option<str>,
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct HeatlistEvent {
+    assign_judges: Option<i64>,
+    heat_range_cat: Option<i64>,
+    student_judge_assignments: Option<bool>,
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct NumberCount { number: Option<f64>, n: i64 }
+
+// ---- the page -----------------------------------------------------------------------------------
+
+pub fn heatlist(c: red.Context, s: Settings) -> http.Response needs { sql.Db } fails { sql.Error, std.NotFound } {
+    let judge = leading_integer(c.segment(0))
+    // `Person.find`, before anything reads the judges' columns that older databases lack; then
+    // `has_one :judge`.
+    if sql.query_as<NewId>("SELECT id FROM people WHERE id = ?", [sql.int(judge)])?.len() == 0 { fail std.NotFound {} }
+    let found = sql.query_as<HeatlistJudge>("""
+        SELECT people.name, judges.id AS row_id, judges.sort, judges.show_assignments AS show,
+          judges.review_solos AS review
+        FROM people LEFT JOIN judges ON judges.id = (SELECT min(id) FROM judges WHERE person_id = people.id)
+        WHERE people.id = ?
+        """, [sql.int(judge)])?
+    if found.len() == 0 { fail std.NotFound {} }
+    let j = found[0].clone()
+    let event = sql.query_opt<HeatlistEvent>("SELECT assign_judges, heat_range_cat, student_judge_assignments FROM events LIMIT 1", [])? ?? fail std.NotFound {}
+    let style: Option<str> = if c.query("style") != "" { .Some(c.query("style")) } else { .None }
+    let style_text = style ?? ""
+    let has_row = j.row_id is .Some
+    let sort: Option<str> = if has_row { j.sort.clone() } else { .Some("back") }
+    let show = if has_row { (j.show ?? "").clone() } else { "first" }
+    let judge_count = sql.query_one<Count>("SELECT count(*) AS n FROM people WHERE type = 'Judge'", [])?.n
+    let assign = (event.assign_judges ?? 0) > 0 && style_text != "emcee" && judge_count > 1
+    let combine = event.heat_range_cat == .Some(1)
+
+    // `Heat.where(number: 1..).group(:number)`: SQLite answers each number with its lowest id.
+    let heats: Vec<ListedHeat> = []
+    for h in listed_heats()? {
+        if h.number < 1.0 { continue }
+        if heats.len() > 0 && heats[heats.len() - 1].number == h.number { continue }
+        heats.push(h.clone())
+    }
+
+    // This judge's scores with something in them, counted by heat number.
+    let scored = sql.query_as<NumberCount>("""
+        SELECT coalesce(heats.number, 0) AS number, count(*) AS n FROM scores JOIN heats ON heats.id = scores.heat_id
+        WHERE scores.judge_id = ? AND scores.heat_id > 0
+          AND (scores.value IS NOT NULL OR scores.comments IS NOT NULL OR scores.good IS NOT NULL OR scores.bad IS NOT NULL)
+        GROUP BY coalesce(heats.number, 0)
+        """, [sql.int(judge)])?
+    let counts = sql.query_as<NumberCount>("SELECT number, count(*) AS n FROM heats WHERE number >= 1 GROUP BY number", [])?
+
+    // `@missed`. With assignments, the heats where this judge has an empty score, and solos not
+    // scored at all.
+    let any_scores = sql.query_one<Count>("SELECT count(*) AS n FROM scores WHERE judge_id = ?", [sql.int(judge)])?.n > 0
+    let by_assignment = assign && any_scores
+    let empty: Vec<f64> = []
+    if by_assignment {
+        for n in sql.query_as<Number>("""
+            SELECT DISTINCT heats.number FROM scores LEFT OUTER JOIN heats ON heats.id = scores.heat_id
+            WHERE scores.judge_id = ? AND scores.good IS NULL AND scores.bad IS NULL AND scores.value IS NULL
+            """, [sql.int(judge)])? {
+            if n.number is .Some(x) { empty.push(x) }
+        }
+        for n in sql.query_as<Number>("SELECT heats.number FROM solos LEFT OUTER JOIN heats ON heats.id = solos.heat_id", [])? {
+            if n.number is .Some(x) && !scored.any({ g => g.number == .Some(x) }) { empty.push(x) }
+        }
+    }
+
+    let unassigned: Vec<f64> = []
+    if assign {
+        let ids: Vec<i64> = if event.student_judge_assignments ?? false {
+            sql.query_as<NewId>("SELECT id FROM categories WHERE use_category_scoring ORDER BY id", [])?.map({ r => r.id })
+        } else { [] }
+        let query = if ids.len() > 0 {
+            let list = std.text.join(ids.map({ n => "$n" }), ", ")
+            "SELECT DISTINCT heats.number FROM heats LEFT OUTER JOIN scores ON scores.heat_id = heats.id INNER JOIN dances ON dances.id = heats.dance_id WHERE heats.category IN ('Open', 'Closed') AND scores.id IS NULL AND dances.closed_category_id NOT IN ($list)"
+        } else {
+            "SELECT DISTINCT heats.number FROM heats LEFT OUTER JOIN scores ON scores.heat_id = heats.id WHERE heats.category IN ('Open', 'Closed') AND scores.id IS NULL"
+        }
+        for n in sql.query_as<Number>(query, [])? { if n.number is .Some(x) && x > 0.0 { unassigned.push(x) } }
+    }
+
+    let show_solos: Option<str> = match j.review { .Some(r) => .Some(r.lower()), .None => .None }
+    let data = agenda_data()?
+    let cats = all_cats(data)
+    let lines: Vec<HeatlistLine> = []
+    // A heading where the category changes, starting from none: heats without one at the top
+    // get no heading.
+    let last: Option<(bool, i64)> = .None
+    for h in heats {
+        let n = h.number
+        let whole = n == n.to_i64().to_f64()
+        let red_row = unassigned.any({ u => u == n })
+        // `@scored[heat.number]`: the keys are floats, and a whole number is looked up as an
+        // integer, which never finds one.
+        let scored_here = !whole && scored.any({ g => g.number == .Some(n) })
+        let missed = if by_assignment {
+            empty.any({ x => x == n })
+        } else if whole {
+            true
+        } else {
+            let done = false
+            for g in scored {
+                if g.number == .Some(n) {
+                    for k in counts { if k.number == .Some(n) { done = g.n == k.n } }
+                }
+            }
+            !done
+        }
+
+        let cat = dance_cat(data, cats, h)
+        let key: Option<(bool, i64)> = match cat { .Some(x) => .Some((x.extension, x.id)), .None => .None }
+        if key != last {
+            let name = match cat { .Some(x) => x.name.clone(), .None => "Uncategorized" }
+            let color = if red_row { "red-500" } else if scored_here { "slate-400" } else { "black" }
+            lines.push(HeatlistLine { heading: true, text: name, color, heat_id: 0, number: n, link: "", star: false })
+            last = key
+        }
+
+        let category = h.category ?? ""
+        if category == "Solo" && show_solos is .Some(which) {
+            let odd = n.to_i64() % 2 != 0
+            if which == "none" || (which == "even" && odd) || (which == "odd" && !odd) { continue }
+        }
+        let color = if red_row { "red-500" } else if scored_here || !missed { "slate-400" } else { "black" }
+        let shown_number = heat_number(n)
+        let multi = category == "Multi"
+        let link = if style_text == "recordings" {
+            "${s.base}/recordings/$judge/heat/$shown_number${if multi { "/1" } else { "" }}"
+        } else {
+            "${s.base}/scores/$judge/heat/$shown_number${if multi { "/1" } else { "" }}${query_string([("style", style.clone())])}"
+        }
+        let label = if combine && (category == "Open" || category == "Closed") { "" } else { category.clone() }
+        let combo = match h.combo_dance { .Some(d) => " / $d", .None => "" }
+        lines.push(HeatlistLine {
+            heading: false, text: "$label ${h.dance ?? ""}$combo", color, heat_id: h.id, number: n, link,
+            star: missed && scored_here,
+        })
+    }
+
+    let page = Heatlist {
+        judge, name: display_name(j.name ?? ""), style: style.clone(), sort: sort.clone(), show, assign,
+        open_help: style_text != "emcee" && scored.len() == 0,
+        unassigned,
+        lines,
+        url: "http://${c.host}${s.base}/scores/$judge/heatlist${query_string([("sort", sort.clone()), ("style", style.clone())])}",
+    }
+    http.Response.html(200, heatlist_page(s, page))
+}
+
+/// `?key=value&...` for the pairs that have a value, as Rails' `to_query` writes them: keys in
+/// order, values form-encoded. `""` when there are none.
+priv fn query_string(pairs: Vec<(str, Option<str>)>) -> str {
+    let out = ""
+    for p in pairs {
+        let .Some(v) = p.1 else { continue }
+        let sep = if out == "" { "?" } else { "&" }
+        out = "$out$sep${p.0}="
+        std.url.encode_form(mut out, v)
+    }
+    out
+}
+
+test "query strings skip what's absent and encode the rest" {
+    assert query_string([]) == ""
+    assert query_string([("style", .None)]) == ""
+    assert query_string([("sort", .Some("level")), ("style", .None)]) == "?sort=level"
+    assert query_string([("sort", .None), ("style", .Some("a b&c"))]) == "?style=a+b%26c"
+    assert query_string([("sort", .Some("back")), ("style", .Some("cards"))]) == "?sort=back&style=cards"
+}
+
+// ---- the judge's settings -----------------------------------------------------------------------
+
+/// `POST /scores/:judge/sort`: `Judge.find_or_create_by(person_id:).update!(sort:)`.
+pub fn sort_scores(c: red.Context, s: Settings) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error, std.NotFound } {
+    judge_setting(c, s, "sort", c.field("sort"))?
+}
+
+/// `POST /people/:id/show_assignments`: the same, for `show_assignments`.
+pub fn show_assignments(c: red.Context, s: Settings) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error, std.NotFound } {
+    judge_setting(c, s, "show_assignments", c.field("show"))?
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct Setting { id: i64, value: Option<str> }
+
+/// Sets a column of the person's judges row, creating the row if there's none, and sends the
+/// browser back to the heat list.
+priv fn judge_setting(c: red.Context, s: Settings, column: str, value: str) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error, std.NotFound } {
+    let raw = c.segment(0)
+    let person = leading_integer(raw)
+    let row = match sql.query_opt<Setting>("SELECT id, $column AS value FROM judges WHERE person_id = ? ORDER BY id LIMIT 1", [sql.int(person)])? {
+        .Some(r) => r,
+        .None => {
+            // `belongs_to :person` validates that the person exists: `update!` raises otherwise.
+            if sql.query_as<NewId>("SELECT id FROM people WHERE id = ?", [sql.int(person)])?.len() == 0 {
+                return http.Response.empty(422)
+            }
+            let now = red.db_now()
+            let id = sql.returning_one<NewId>(
+                "INSERT INTO judges (person_id, created_at, updated_at) VALUES (?, ?, ?) RETURNING id",
+                [sql.int(person), sql.text(now), sql.text(now)])?.id
+            sql.query_one<Setting>("SELECT id, $column AS value FROM judges WHERE id = ?", [sql.int(id)])?
+        }
+    }
+    if row.value != .Some(value.clone()) {
+        let _ = sql.exec("UPDATE judges SET $column = ?, updated_at = ? WHERE id = ?",
+            [sql.text(value), sql.text(red.db_now()), sql.int(row.id)])?
+    }
+    let field = c.field("style")
+    let style: Option<str> = if field == "" || field == "radio" { .None } else { .Some(field) }
+    let segment = ""
+    std.url.encode_component(mut segment, raw)
+    let location = "http://${c.host}${s.base}/scores/$segment/heatlist${query_string([("style", style)])}"
+    http.Response.empty(302).with_header("Location", location)
+}
