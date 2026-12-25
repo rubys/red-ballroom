@@ -164,7 +164,9 @@ DATABASE=~/git/showcase/db/2025-boston.sqlite3 bin/showcase   # then open /offli
 
 **Checked.** `worker/bin/showcase-wasm` serves the WebAssembly build over HTTP, configured like
 `bin/showcase`, so every comparison runs against it with
-`BLOOD_SHOWCASE=$PWD/worker/bin/showcase-wasm`: RESULTS. In headless Chrome: the worker installs;
+`BLOOD_SHOWCASE=$PWD/worker/bin/showcase-wasm`. All match Rails: pages for 704 databases
+(39,094 responses), JSON for 704 (5,112), writes for 446 (11,768 requests) and finals for 17
+(2,354 pages, 10,648 scores). In headless Chrome: the worker installs;
 with the server stopped, heat pages still draw, a mark clicked through showcase's own Stimulus
 controller is saved and survives a reload and a restart of the worker; when the server is back the
 queued marks reach its database.
