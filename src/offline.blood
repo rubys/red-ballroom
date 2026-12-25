@@ -235,58 +235,54 @@ pub fn load_offline_data(data: std.json.Value, judge: i64, mut step: str) needs 
     // seating), so this connection doesn't check foreign keys while loading.
     step = "PRAGMA foreign_keys = OFF"
     sql.exec_script("PRAGMA foreign_keys = OFF")?
-    sql.tx(|mut tx: sql.Tx| -> () {
-        let id = tx.id()
-        let stmt = 1000u64
-        for t in items(field(data, "tables")) {
-            let name = json_str(t, "name") ?? continue
-            let schema = json_str(t, "schema") ?? continue
-            step = schema.clone()
-            let _ = sql.Db.run(sql.TxScope.In(id), sql.BatchKind.Exec, schema, [], 0u64)?
-            let columns = items(field(t, "columns"))
-            let names: Vec<str> = []
-            let holes: Vec<str> = []
-            for c in columns {
-                names.push("\"${c.as_str() ?? ""}\"")
-                holes.push("?")
-            }
-            let insert = "INSERT INTO \"$name\" (${std.text.join(names, ", ")}) VALUES (${std.text.join(holes, ", ")})"
-            stmt = stmt + 1u64
-            step = insert.clone()
-            for row in items(field(t, "rows")) {
-                let vals: Vec<sql.Val> = []
-                for i in 0u64..row.len() { vals.push(json_val(element(row, i) ?? std.json.Value.Null)) }
-                let _ = sql.Db.run(sql.TxScope.In(id), sql.BatchKind.Exec, insert, vals.view_of(), stmt)?
-            }
-        }
-        for x in items(field(data, "indexes")) {
-            step = x.as_str() ?? ""
-            let _ = sql.Db.run(sql.TxScope.In(id), sql.BatchKind.Exec, x.as_str() ?? "", [], 0u64)?
-        }
-        step = "sqlite_sequence"
-        for q in items(field(data, "sequence")) {
-            let name = (element(q, 0u64) ?? continue).as_str() ?? continue
-            let seq = (element(q, 1u64) ?? continue).as_i64() ?? continue
-            let _ = sql.Db.run(sql.TxScope.In(id), sql.BatchKind.Exec,
-                "UPDATE sqlite_sequence SET seq = ? WHERE name = ?", [sql.int(seq), sql.text(name)], 0u64)?
-            let _ = sql.Db.run(sql.TxScope.In(id), sql.BatchKind.Exec,
-                "INSERT INTO sqlite_sequence (name, seq) SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = ?)",
-                [sql.text(name), sql.int(seq), sql.text(name)], 0u64)?
-        }
-        step = "offline_base_scores"
-        let _ = sql.Db.run(sql.TxScope.In(id), sql.BatchKind.Exec,
-            "CREATE TABLE offline_base_scores (id integer PRIMARY KEY, updated_at varchar, heat_id integer, slot integer, person_id integer, value varchar, good varchar, bad varchar, comments varchar)",
-            [], 0u64)?
-        let _ = sql.Db.run(sql.TxScope.In(id), sql.BatchKind.Exec,
-            "INSERT INTO offline_base_scores SELECT id, updated_at, heat_id, slot, person_id, value, good, bad, comments FROM scores WHERE judge_id = ?",
-            [sql.int(judge)], 0u64)?
-        step = "offline_base_judge"
-        let _ = sql.Db.run(sql.TxScope.In(id), sql.BatchKind.Exec,
-            "CREATE TABLE offline_base_judge (id integer PRIMARY KEY, sort varchar, show_assignments varchar)", [], 0u64)?
-        let _ = sql.Db.run(sql.TxScope.In(id), sql.BatchKind.Exec,
-            "INSERT INTO offline_base_judge SELECT id, sort, show_assignments FROM judges WHERE person_id = ? ORDER BY id LIMIT 1",
-            [sql.int(judge)], 0u64)?
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let id: u64 = tx.id()
+        provide { sql.InTx(id) } { load_in(data, judge, mut step)? }
     })?
+}
+
+/// `load_offline_data`'s work, inside its transaction.
+priv fn load_in(data: std.json.Value, judge: i64, mut step: str) needs { sql.Db } fails { sql.Error } {
+    let stmt = 1000u64
+    for t in items(field(data, "tables")) {
+        let name = json_str(t, "name") ?? continue
+        let schema = json_str(t, "schema") ?? continue
+        step = schema.clone()
+        let _ = sql.exec(schema, [])?
+        let names: Vec<str> = []
+        let holes: Vec<str> = []
+        for c in items(field(t, "columns")) {
+            names.push("\"${c.as_str() ?? ""}\"")
+            holes.push("?")
+        }
+        let insert = "INSERT INTO \"$name\" (${std.text.join(names, ", ")}) VALUES (${std.text.join(holes, ", ")})"
+        stmt = stmt + 1u64
+        step = insert.clone()
+        for row in items(field(t, "rows")) {
+            let vals: Vec<sql.Val> = []
+            for i in 0u64..row.len() { vals.push(json_val(element(row, i) ?? std.json.Value.Null)) }
+            // By statement id, so every row reuses one prepared statement; `sql.exec` prepares each time.
+            let _ = sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Exec, insert, vals.view_of(), stmt)?
+        }
+    }
+    for x in items(field(data, "indexes")) {
+        step = x.as_str() ?? ""
+        let _ = sql.exec(x.as_str() ?? "", [])?
+    }
+    step = "sqlite_sequence"
+    for q in items(field(data, "sequence")) {
+        let name = (element(q, 0u64) ?? continue).as_str() ?? continue
+        let seq = (element(q, 1u64) ?? continue).as_i64() ?? continue
+        let _ = sql.exec("UPDATE sqlite_sequence SET seq = ? WHERE name = ?", [sql.int(seq), sql.text(name)])?
+        let _ = sql.exec("INSERT INTO sqlite_sequence (name, seq) SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = ?)",
+            [sql.text(name), sql.int(seq), sql.text(name)])?
+    }
+    step = "offline_base_scores"
+    let _ = sql.exec("CREATE TABLE offline_base_scores (id integer PRIMARY KEY, updated_at varchar, heat_id integer, slot integer, person_id integer, value varchar, good varchar, bad varchar, comments varchar)", [])?
+    let _ = sql.exec("INSERT INTO offline_base_scores SELECT id, updated_at, heat_id, slot, person_id, value, good, bad, comments FROM scores WHERE judge_id = ?", [sql.int(judge)])?
+    step = "offline_base_judge"
+    let _ = sql.exec("CREATE TABLE offline_base_judge (id integer PRIMARY KEY, sort varchar, show_assignments varchar)", [])?
+    let _ = sql.exec("INSERT INTO offline_base_judge SELECT id, sort, show_assignments FROM judges WHERE person_id = ? ORDER BY id LIMIT 1", [sql.int(judge)])?
 }
 
 /// A score of the judge's as they left it: one from the server, by `id`, or a new one, which
@@ -357,20 +353,6 @@ priv fn json_str(v: std.json.Value, key: str) -> Option<str> {
     x.as_str()
 }
 
-/// `s` with its `?`s bound to `params`, to run inside a transaction: a query outside it would wait
-/// for the writer the transaction holds.
-priv fn tq(s: str, params: [sql.Val]) -> sql.Query {
-    let parts = std.text.split(s, "?")
-    let b: sql.QueryBuilder = sql.begin(params.len(), s.len())
-    for i in 0u64..parts.len() {
-        b.lit(parts[i])
-        if i < params.len() { b.push_val(params[i].clone()) }
-    }
-    b.finish()
-}
-
-priv fn int_val(v: Option<i64>) -> sql.Val { match v { .Some(n) => sql.int(n), .None => sql.null() } }
-priv fn str_val(v: Option<str>) -> sql.Val { match v { .Some(t) => sql.text(t), .None => sql.null() } }
 
 /// Why `body` isn't changes as `offline_changes` writes them, or "" if it is. Every score names
 /// all of heat_id, slot, person_id, value, good, bad and comments, each an integer or a string as
@@ -461,104 +443,105 @@ priv fn has_value(value: Option<str>, good: Option<str>, bad: Option<str>, comme
 /// cleared one changed at all, or one deleted. `changes` is taken as `offline_changes_problem`
 /// found it.
 pub fn apply_offline_changes(judge: i64, changes: OfflineChanges, now: str) -> Applied needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> Applied {
+        let id: u64 = tx.id()
+        provide { sql.InTx(id) } { apply_in(judge, changes, now)? }
+    })?
+}
+
+/// `apply_offline_changes`' work, inside its transaction.
+priv fn apply_in(judge: i64, changes: OfflineChanges, now: str) -> Applied needs { sql.Db } fails { sql.Error } {
     let conflicts: Vec<Conflict> = []
     let count = 0i64
     let notify = false
     let fields = "SELECT id, judge_id, updated_at, heat_id, slot, person_id, value, good, bad, comments FROM scores"
-    sql.tx(|mut tx: sql.Tx| -> () {
-        let id = tx.id()
-        for c in changes.scores.clone() ?? [] {
-            let base = c.base_updated_at.clone()
-            let heat = c.heat_id
-            let slot = c.slot
-            let person = c.person_id
-            let value = c.value.clone()
-            let good = c.good.clone()
-            let bad = c.bad.clone()
-            let comments = c.comments.clone()
-            let stale = false
-            let held: Option<Held> = match c.id {
-                .Some(sid) => {
-                    let found = tx.query_opt<Held>(tq("$fields WHERE id = ? AND judge_id = ?", [sql.int(sid), sql.int(judge)]))?
-                    match found {
-                        .Some(h) => {
-                            stale = base.is_some() && base != .Some(h.updated_at.clone())
-                            .Some(h)
-                        },
-                        .None => {
-                            conflicts.push(Conflict { id: sid, reason: "deleted" })
-                            .None
-                        },
-                    }
-                },
-                .None => .None,
-            }
-            let target: Option<Held> = match held {
-                .Some(h) => .Some(h),
-                .None => tx.query_opt<Held>(tq("$fields WHERE judge_id = ? AND heat_id IS ? AND slot IS ? AND person_id IS ? ORDER BY id LIMIT 1",
-                    [sql.int(judge), int_val(heat), int_val(slot), int_val(person)]))?,
-            }
-            match target {
-                .Some(h) => {
-                    if h.heat_id != heat || h.slot != slot || h.person_id != person || h.value != value || h.good != good || h.bad != bad || h.comments != comments {
-                        // Someone else changed it since the judge's copy, to something else.
-                        if stale {
-                            conflicts.push(Conflict { id: h.id, reason: "changed" })
-                        }
-                        let _ = sql.Db.run(sql.TxScope.In(id), sql.BatchKind.Exec,
-                            "UPDATE scores SET heat_id = ?, slot = ?, person_id = ?, value = ?, good = ?, bad = ?, comments = ?, updated_at = ? WHERE id = ?",
-                            [int_val(heat), int_val(slot), int_val(person), str_val(value), str_val(good), str_val(bad), str_val(comments), sql.text(now), sql.int(h.id)], 0u64)?
-                        count = count + 1
-                        if has_value(value, good, bad, comments) { notify = true }
-                    }
-                },
-                .None => {
-                    // Keep the id the score has in the judge's copy if nothing here has had it yet,
-                    // as when nobody else added scores meanwhile.
-                    let seq = tx.scalar_opt<i64>(tq("SELECT seq FROM sqlite_sequence WHERE name = 'scores'", []))? ?? 0
-                    let local = c.local_id
-                    let keep: Option<i64> = match local { .Some(n) if n > seq => .Some(n), _ => .None }
-                    let _ = sql.Db.run(sql.TxScope.In(id), sql.BatchKind.Exec,
-                        "INSERT INTO scores (id, judge_id, heat_id, slot, person_id, value, good, bad, comments, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        [int_val(keep), sql.int(judge), int_val(heat), int_val(slot), int_val(person), str_val(value), str_val(good), str_val(bad), str_val(comments), sql.text(now), sql.text(now)], 0u64)?
-                    count = count + 1
-                    if has_value(value, good, bad, comments) { notify = true }
-                },
-            }
-        }
-        for c in changes.cleared.clone() ?? [] {
-            let sid = c.id
-            let found = tx.query_opt<Held>(tq("$fields WHERE id = ? AND judge_id = ?", [sql.int(sid), sql.int(judge)]))?
-            let .Some(h) = found else { continue }
-            let base = c.base_updated_at.clone()
-            if base.is_some() && base != .Some(h.updated_at.clone()) {
-                conflicts.push(Conflict { id: sid, reason: "changed" })
-            }
-            let _ = sql.Db.run(sql.TxScope.In(id), sql.BatchKind.Exec, "DELETE FROM scores WHERE id = ?", [sql.int(sid)], 0u64)?
-            count = count + 1
-            if has_value(h.value, h.good, h.bad, h.comments) { notify = true }
-        }
-        match changes.settings.clone() {
-            .Some(st) => {
-                let sort = st.sort
-                let show = st.show_assignments ?? "first"
-                let row = tx.query_opt<JudgeRow>(tq("SELECT id, sort, show_assignments FROM judges WHERE person_id = ? ORDER BY id LIMIT 1", [sql.int(judge)]))?
-                match row {
-                    .Some(j) => if j.sort != sort || j.show_assignments != show {
-                        let _ = sql.Db.run(sql.TxScope.In(id), sql.BatchKind.Exec,
-                            "UPDATE judges SET sort = ?, show_assignments = ?, updated_at = ? WHERE id = ?",
-                            [str_val(sort), sql.text(show), sql.text(now), sql.int(j.id)], 0u64)?
+    for c in changes.scores.clone() ?? [] {
+        let base = c.base_updated_at.clone()
+        let heat = c.heat_id
+        let slot = c.slot
+        let person = c.person_id
+        let value = c.value.clone()
+        let good = c.good.clone()
+        let bad = c.bad.clone()
+        let comments = c.comments.clone()
+        let stale = false
+        let held: Option<Held> = match c.id {
+            .Some(sid) => {
+                let found = sql.query_opt<Held>("$fields WHERE id = ? AND judge_id = ?", [sql.int(sid), sql.int(judge)])?
+                match found {
+                    .Some(h) => {
+                        stale = base.is_some() && base != .Some(h.updated_at.clone())
+                        .Some(h)
                     },
                     .None => {
-                        let _ = sql.Db.run(sql.TxScope.In(id), sql.BatchKind.Exec,
-                            "INSERT INTO judges (person_id, sort, show_assignments, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
-                            [sql.int(judge), str_val(sort), sql.text(show), sql.text(now), sql.text(now)], 0u64)?
+                        conflicts.push(Conflict { id: sid, reason: "deleted" })
+                        .None
                     },
                 }
             },
-            .None => (),
+            .None => .None,
         }
-    })?
+        let target: Option<Held> = match held {
+            .Some(h) => .Some(h),
+            .None => sql.query_opt<Held>("$fields WHERE judge_id = ? AND heat_id IS ? AND slot IS ? AND person_id IS ? ORDER BY id LIMIT 1",
+                [sql.int(judge), heat.to_val()?, slot.to_val()?, person.to_val()?])?,
+        }
+        match target {
+            .Some(h) => {
+                if h.heat_id != heat || h.slot != slot || h.person_id != person || h.value != value || h.good != good || h.bad != bad || h.comments != comments {
+                    // Someone else changed it since the judge's copy, to something else.
+                    if stale {
+                        conflicts.push(Conflict { id: h.id, reason: "changed" })
+                    }
+                    let _ = sql.exec("UPDATE scores SET heat_id = ?, slot = ?, person_id = ?, value = ?, good = ?, bad = ?, comments = ?, updated_at = ? WHERE id = ?",
+                        [heat.to_val()?, slot.to_val()?, person.to_val()?, value.to_val()?, good.to_val()?, bad.to_val()?, comments.to_val()?, sql.text(now), sql.int(h.id)])?
+                    count = count + 1
+                    if has_value(value, good, bad, comments) { notify = true }
+                }
+            },
+            .None => {
+                // Keep the id the score has in the judge's copy if nothing here has had it yet,
+                // as when nobody else added scores meanwhile.
+                let seq = sql.scalar_opt<i64>("SELECT seq FROM sqlite_sequence WHERE name = 'scores'", [])? ?? 0
+                let local = c.local_id
+                let keep: Option<i64> = match local { .Some(n) if n > seq => .Some(n), _ => .None }
+                let _ = sql.exec("INSERT INTO scores (id, judge_id, heat_id, slot, person_id, value, good, bad, comments, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    [keep.to_val()?, sql.int(judge), heat.to_val()?, slot.to_val()?, person.to_val()?, value.to_val()?, good.to_val()?, bad.to_val()?, comments.to_val()?, sql.text(now), sql.text(now)])?
+                count = count + 1
+                if has_value(value, good, bad, comments) { notify = true }
+            },
+        }
+    }
+    for c in changes.cleared.clone() ?? [] {
+        let sid = c.id
+        let found = sql.query_opt<Held>("$fields WHERE id = ? AND judge_id = ?", [sql.int(sid), sql.int(judge)])?
+        let .Some(h) = found else { continue }
+        let base = c.base_updated_at.clone()
+        if base.is_some() && base != .Some(h.updated_at.clone()) {
+            conflicts.push(Conflict { id: sid, reason: "changed" })
+        }
+        let _ = sql.exec("DELETE FROM scores WHERE id = ?", [sql.int(sid)])?
+        count = count + 1
+        if has_value(h.value, h.good, h.bad, h.comments) { notify = true }
+    }
+    match changes.settings.clone() {
+        .Some(st) => {
+            let sort = st.sort
+            let show = st.show_assignments ?? "first"
+            let row = sql.query_opt<JudgeRow>("SELECT id, sort, show_assignments FROM judges WHERE person_id = ? ORDER BY id LIMIT 1", [sql.int(judge)])?
+            match row {
+                .Some(j) => if j.sort != sort || j.show_assignments != show {
+                    let _ = sql.exec("UPDATE judges SET sort = ?, show_assignments = ?, updated_at = ? WHERE id = ?",
+                        [sort.to_val()?, sql.text(show), sql.text(now), sql.int(j.id)])?
+                },
+                .None => {
+                    let _ = sql.exec("INSERT INTO judges (person_id, sort, show_assignments, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                        [sql.int(judge), sort.to_val()?, sql.text(show), sql.text(now), sql.text(now)])?
+                },
+            }
+        },
+        .None => (),
+    }
     Applied { count, conflicts, notify }
 }
 
