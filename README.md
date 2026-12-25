@@ -134,6 +134,54 @@ browsers (status 426).
 
 Not planned: admin pages, login (Navigator handles it in production), PDFs, spreadsheets and uploads.
 
+## In the browser, with or without a network
+
+Step 4 asks whether the same code can serve the judges online and offline. It can: the whole app
+(routes, queries and views) compiles to WebAssembly unchanged, and runs in a service worker on a
+copy of the event's database.
+
+- `worker/worker.blood` is the entry point: `rb_open` takes the database's bytes and settings,
+  `rb_request` answers a request with `http.call` (no socket), and `rb_image` hands back the bytes
+  with whatever the request changed. Each request opens the bytes with `sql.sqlite.Image`, so state
+  between requests is just a `Vec<u8>` in a `std.hot` box. The module has no imports at all.
+- `worker/js/red-ballroom.mjs` wraps those exports for Node, a page or a worker.
+- `worker/js/sw.js` is the service worker. It answers every page and every score from the
+  WebAssembly app, keeps the database in IndexedDB, queues each change, and sends the queue to the
+  server, in order, whenever it can; then it refreshes its copy from the server. Online or not,
+  the judge's pages are drawn in the browser.
+- `GET /offline/{judge}` installs the worker and opens that judge's heat list;
+  `GET /offline/config` and `GET /offline/database` give the worker its settings and a copy of the
+  database (`sql.sqlite.Snapshot`).
+
+```sh
+worker/build                     # builds worker/red-ballroom.wasm and copies it, with the JS, into public/
+blood build --dev showcase.main -o bin/showcase
+DATABASE=~/git/showcase/db/2025-boston.sqlite3 bin/showcase   # then open /offline/<judge id>
+```
+
+`sql.sqlite.Image` and `Snapshot` aren't in Blood yet: they are on a branch, built with
+`BLOOD_PKG_OFFICIAL_REPO` pointing at a clone that has it, and proposed upstream.
+
+**Checked.** `worker/bin/showcase-wasm` serves the WebAssembly build over HTTP, configured like
+`bin/showcase`, so every comparison runs against it with
+`BLOOD_SHOWCASE=$PWD/worker/bin/showcase-wasm`: RESULTS. In headless Chrome: the worker installs;
+with the server stopped, heat pages still draw, a mark clicked through showcase's own Stimulus
+controller is saved and survives a reload and a restart of the worker; when the server is back the
+queued marks reach its database.
+
+**Cost.** The module is 6.7 MB (1.7 MB with brotli). On the largest database with judges (2.8 MB)
+a heat page takes 27 to 38 ms and the heat list 74 ms, about what the native server takes; copying
+the database in and out on every request is a few milliseconds of that.
+
+**Not done.** No live updates in the browser, so the emcee's counter doesn't follow other devices
+while offline. The copy is the whole database, names, invoices and all; a real version would send
+a judge only what judging needs. Opening a final deals the ranks left at random and keeps them
+locally, but that isn't sent, so the server deals its own: the two can differ until the judge
+drags a couple. Changes made on the server while the worker has unsent changes are seen only once
+the queue is empty and the copy refreshed. The other approach, compiling only the views and
+feeding them JSON, would have meant keeping two data paths in step; with the whole app running,
+there is nothing to keep in step.
+
 ## Run it
 
 ```sh
