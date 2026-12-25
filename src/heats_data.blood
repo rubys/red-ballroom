@@ -16,7 +16,7 @@ priv struct JudgeInfo {
     present: Option<bool>,
 }
 
-@derive(sql.Row, Eq, Show)
+@derive(sql.Row, std.Json, Eq, Show)
 priv struct EventInfo {
     id: i64,
     name: Option<str>,
@@ -55,7 +55,7 @@ priv struct EntryRow {
 @derive(sql.Row, Eq, Show)
 priv struct SoloRow { id: i64, heat_id: i64, combo_dance_id: Option<i64> }
 
-@derive(sql.Row, Eq, Show)
+@derive(sql.Row, std.Json, Eq, Show)
 priv struct FormationRow { id: i64, solo_id: i64, person_id: i64, on_floor: Option<bool> }
 
 @derive(sql.Row, Eq, Show)
@@ -76,8 +76,8 @@ priv struct ScoreRow {
 @derive(sql.Row, Eq, Show)
 priv struct MultiRow { dance_id: i64, parent_id: i64 }
 
-@derive(sql.Row, Eq, Show)
-priv struct FeedbackRow { id: i64, value: Option<str>, abbr: Option<str>, position: Option<i64> }
+@derive(sql.Row, std.Json, Eq, Show)
+priv struct FeedbackRow { id: i64, value: Option<str>, abbr: Option<str>, @std.Json(rename: "order") position: Option<i64> }
 
 @derive(sql.Row, Eq, Show)
 priv struct CategoryScoring { id: i64, name: Option<str>, use_category_scoring: Option<bool> }
@@ -425,23 +425,7 @@ priv fn version_stamp(judge: i64) -> Option<str> needs { sql.Db } fails { sql.Er
 
 priv fn write_event(mut w: std.json.Writer, e: EventInfo) {
     w.key("event")
-    w.begin_object()
-    w.field_i64("id", e.id)
-    w.field("name", e.name)
-    w.field("open_scoring", e.open_scoring)
-    w.field("closed_scoring", e.closed_scoring)
-    w.field("multi_scoring", e.multi_scoring)
-    w.field("solo_scoring", e.solo_scoring)
-    w.field("heat_range_cat", e.heat_range_cat)
-    w.field("assign_judges", e.assign_judges)
-    w.field("backnums", e.backnums)
-    w.field("track_ages", e.track_ages)
-    w.field("ballrooms", e.ballrooms)
-    w.field("column_order", e.column_order)
-    w.field("judge_comments", e.judge_comments)
-    w.field("pro_am", e.pro_am)
-    w.field("student_judge_assignments", e.student_judge_assignments)
-    w.end_object()
+    w.value(e)
 }
 
 priv fn write_judge(mut w: std.json.Writer, j: JudgeInfo, sort_order: str, show: str) {
@@ -688,12 +672,7 @@ priv fn write_records(mut w: std.json.Writer, t: Tables, data: AgendaData, event
     w.begin_object()
     for f in formations {
         w.key("${f.id}")
-        w.begin_object()
-        w.field_i64("id", f.id)
-        w.field_i64("solo_id", f.solo_id)
-        w.field_i64("person_id", f.person_id)
-        w.field("on_floor", f.on_floor)
-        w.end_object()
+        w.value(f)
     }
     w.end_object()
 
@@ -731,14 +710,7 @@ priv fn write_lists(mut w: std.json.Writer, t: Tables, data: AgendaData, event: 
     let feedbacks = sql.query_as<FeedbackRow>("SELECT id, value, abbr, \"order\" AS position FROM feedbacks ORDER BY id", [])?
     w.key("feedbacks")
     w.begin_array()
-    for f in feedbacks {
-        w.begin_object()
-        w.field_i64("id", f.id)
-        w.field("value", f.value)
-        w.field("abbr", f.abbr)
-        w.field("order", f.position)
-        w.end_object()
-    }
+    for f in feedbacks { w.value(f) }
     w.end_array()
 
     // `validate_feedbacks`.
