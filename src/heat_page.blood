@@ -67,10 +67,6 @@ pub struct HeatRow {
     pub value: str,
     pub good: str,
     pub bad: str,
-    /// The marks the fixed feedback grids show. Rails keys category scores by student but looks
-    /// these up by heat id, so they're the marks of a student whose person id is the heat's.
-    pub good_by_heat: str,
-    pub bad_by_heat: str,
     pub comment: str,
 }
 
@@ -290,9 +286,6 @@ pub fn heat_page(c: red.Context, s: Settings, with_slot: bool) -> http.Response 
     let grouped = group_subjects(event.ballrooms, data, cats, subjects, sort, show == "mixed", heat_groups(listed), mut full_agenda)?
     if scores.len() > 0 { scores.push("") }
 
-    let students: Vec<i64> = []
-    for r in grouped.1 { for x in r.1 { students.push(x.student) } }
-
     let rooms: Vec<(str, Vec<HeatRow>)> = []
     for r in grouped.1 {
         let rows: Vec<HeatRow> = []
@@ -309,7 +302,6 @@ pub fn heat_page(c: red.Context, s: Settings, with_slot: bool) -> http.Response 
             let row = if category_scoring {
                 let cs = category_score(my_scores, category_id, x.student)
                 let good: Option<str> = match cs { .Some(r) => r.good.clone(), .None => Option.None }
-                let by_heat = category_score(my_scores, category_id, h.id)
                 HeatRow {
                     heat_id: h.id, row_id: "heat_${h.id}_student_${x.student}", student: .Some(x.student),
                     dance_id: h.dance_id ?? 0, back: h.back,
@@ -318,11 +310,10 @@ pub fn heat_page(c: red.Context, s: Settings, with_slot: bool) -> http.Response 
                     second_name: if lead_first { follow.clone() } else { lead.clone() },
                     category_prefix: "", subcat, studio,
                     result: opt(good.clone()),
-                    value: "",
+                    // `post_feedback` keeps the overall score in value; `post` keeps a mark in good.
+                    value: if feedback_kind { match cs { .Some(r) => opt(r.value), .None => "" } } else { "" },
                     good: if feedback_kind { opt(good) } else { "" },
                     bad: if feedback_kind { match cs { .Some(r) => opt(r.bad), .None => "" } } else { "" },
-                    good_by_heat: if feedback_kind && students.contains(h.id) { match by_heat.clone() { .Some(r) => opt(r.good), .None => "" } } else { "" },
-                    bad_by_heat: if feedback_kind && students.contains(h.id) { match by_heat { .Some(r) => opt(r.bad), .None => "" } } else { "" },
                     comment: "",
                 }
             } else {
@@ -341,7 +332,7 @@ pub fn heat_page(c: red.Context, s: Settings, with_slot: bool) -> http.Response 
                     dance_id: h.dance_id ?? 0, back: h.back, assign: x.assigned,
                     first_name: if lead_first { lead.clone() } else { follow.clone() },
                     second_name: if lead_first { follow.clone() } else { lead.clone() },
-                    category_prefix: "", subcat, studio, result, value, good: good.clone(), bad: bad.clone(), good_by_heat: good, bad_by_heat: bad, comment: "",
+                    category_prefix: "", subcat, studio, result, value, good, bad, comment: "",
                 }
             }
             // The assignment ring only means something when judges are assigned.
@@ -361,19 +352,17 @@ pub fn heat_page(c: red.Context, s: Settings, with_slot: bool) -> http.Response 
         if h.number < 1.0 { continue }
         if numbered.len() > 0 && numbered[numbered.len() - 1].number == h.number { continue }
         let solo = (h.category ?? "") == "Solo"
-        // Heat#number is an Integer when whole; Rails asks a fractional one, a Float, `odd?` or
-        // `even?`, which Float doesn't answer.
-        if solo && (review == "even" || review == "odd") && h.number != h.number.floor() {
-            return http.Response.text(500, "Float has no odd? or even?")
-        }
+        // The current heat stays, so a solo this judge doesn't review, opened directly, still has
+        // neighbours. Fractional heats go by their whole part.
         let odd = h.number.to_i64() % 2 != 0
-        if solo && (review == "none" || (review == "even" && odd) || (review == "odd" && !odd)) { continue }
+        let skipped = review == "none" || (review == "even" && odd) || (review == "odd" && !odd)
+        if solo && skipped && h.number != n { continue }
         numbered.push(h.clone())
     }
     let index = 0u64
     let found = false
     for i in 0..numbered.len() { if numbered[i].number == n { index = i; found = true; break } }
-    // Rails fails on `index + 1` with no index.
+    // Rails fails on `index + 1` with no index: a heat numbered below 1.
     if !found { return http.Response.text(500, "heat $number isn't in the judge's list") }
     let heat_length = if category_name == "Multi" { parent_heat_length(data, multis, dance_id) ?? 0 } else { 0 }
     let max_slots = if scrutineering { heat_length * 2 } else { heat_length }

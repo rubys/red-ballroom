@@ -100,10 +100,12 @@ exist, and compares the redirects and the judges tables: all 50 events in a samp
 requests. In a browser the radio buttons submit themselves through Turbo, as in showcase.
 
 The heat page in the table style covers category scoring, multi-dance slots and semi-finals,
-judge assignments with each couple's back number coloured, and Rails' errors: where showcase fails
-(a heat missing from the judge's list, a fractional solo heat for a judge who reviews only even or
-odd solos), this app answers 500 too. Cards, finals ranked by dragging, solos and the emcee view
-answer 501 for now.
+and judge assignments with each couple's back number coloured. Comparing it found three bugs in
+showcase, since fixed there (showcase 2f463af7): a fractional solo heat broke every heat page for a
+judge who reviews only even or odd solos; a solo such a judge doesn't review, opened directly, had
+no place in the navigation; and with category scoring the feedback grids didn't show the student's
+marks. This app matches the fixed behaviour. Cards, finals ranked by dragging, solos and the emcee
+view answer 501 for now.
 
 The last full run of `bin/compare-pages`, heat lists plus heat pages for up to three judges (the
 first and last heats, a random dozen, fractional and multi-dance heats with each slot, and a heat

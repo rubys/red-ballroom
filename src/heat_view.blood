@@ -191,11 +191,11 @@ priv fn feedback_row(s: Settings, p: HeatPage, row: HeatRow, ballroom: bool) -> 
           <button disabled class="open-fb"><abbr>S</abbr><span>Styling</span></button>
         """)
         html"""
-        <div class="grid good" data-value="${row.good_by_heat}" style="grid-template-columns: 100px repeat(6, 1fr)">
+        <div class="grid good" data-value="${row.good}" style="grid-template-columns: 100px repeat(6, 1fr)">
           <div class="bg-gray-200 inline-flex justify-center items-center">Good</div>
           $six
         </div>
-        <div class="grid bad"  data-value="${row.bad_by_heat}" style="grid-template-columns: 100px repeat(6, 1fr)">
+        <div class="grid bad"  data-value="${row.bad}" style="grid-template-columns: 100px repeat(6, 1fr)">
           <div class="bg-gray-200 inline-flex justify-center items-center">Needs Work</div>
           $six
         </div>
@@ -215,10 +215,10 @@ priv fn feedback_row(s: Settings, p: HeatPage, row: HeatRow, ballroom: bool) -> 
         """)
         html"""
         <div class="grid grid-cols-2 w-full divide-x-2 divide-black">
-          <div class="grid grid-cols-5 good" data-value="${row.good_by_heat}" title="Good Job With">
+          <div class="grid grid-cols-5 good" data-value="${row.good}" title="Good Job With">
             $ten
           </div>
-          <div class="grid grid-cols-5 bad"  data-value="${row.bad_by_heat}" title="Needs Work On">
+          <div class="grid grid-cols-5 bad"  data-value="${row.bad}" title="Needs Work On">
             $ten
           </div>
         </div>
