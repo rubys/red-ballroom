@@ -1,4 +1,5 @@
-/// `scores/heat.html.erb`, with `_heat_header`, `_info_box`, `_table_heat` and
+/// `scores/heat.html.erb`, with `_heat_header`, `_info_box`, one of `_solo_heat`, `_rank_heat`,
+/// `_table_heat` or `_cards_heat`, and
 /// `_navigation_footer`, drawn from a [[HeatPage]].
 namespace showcase
 
@@ -28,7 +29,10 @@ pub fn heat_view(s: Settings, p: HeatPage) -> http.SafeHtml {
         >
 
         <div class="flex-1 flex flex-row overflow-hidden">
-          ${table_heat(s, p)}
+          ${match p.solo.clone() {
+              .Some(solo) => solo_heat(p, solo),
+              .None => if p.final { rank_heat(s, RankView { judge: p.judge, slot: p.slot, lead_follow: p.lead_follow, ranks: p.ranks.clone(), splits: p.splits.clone() }, start_heat_button(p)) } else if p.style != "cards" || p.scores.len() == 0 { table_heat(s, p) } else { cards_heat(p) },
+          }}
         </div>
 
         <div class="flex-shrink-0">
@@ -42,6 +46,24 @@ pub fn heat_view(s: Settings, p: HeatPage) -> http.SafeHtml {
 priv fn heat_header(s: Settings, p: HeatPage) -> http.SafeHtml {
     let combo = match p.combo { .Some(c) => html"/ $c", .None => html.empty() }
     let backs = match p.judge_backs { .Some(b) => html"<div class=\"text-2xl\">${raw(b)}</div>", .None => html.empty() }
+    let emcee = if p.style == "emcee" && p.solo is .None {
+        let song = match p.song {
+            .Some(x) => {
+                let artist = if x.artist == "" { html.empty() } else { html"- ${x.artist}" }
+                html"""
+                <audio controls preload="auto" style="display: inline">
+                  <source src=${x.src} type=${x.content_type}>
+                </audio>
+                <div class="font-normal text-sm">${x.title}$artist</div>
+                """
+            }
+            .None => html.empty(),
+        }
+        html"""
+        <div class="font-normal">${p.couples} ${if p.couples == 1 { "couple" } else { "couples" }} on the floor</div>
+        $song
+        """
+    } else { html.empty() }
     let slot = match p.slot_display {
         .Some(d) => {
             let names = p.multi_names ?? ""
@@ -58,12 +80,13 @@ priv fn heat_header(s: Settings, p: HeatPage) -> http.SafeHtml {
     }
     html"""
     <h1 class="grow font-bold text-4xl pt-1 pb-3 text-center mx-8">
-      <a rel="up" href="${s.base}/scores/${p.judge}/heatlist?style=radio#heat_${p.heat_id}">
+      <a rel="up" href="${s.base}/scores/${p.judge}/heatlist?style=${p.style}#heat_${p.heat_id}">
         <span>Heat ${p.number}:<br class="block sm:hidden"> ${p.dance}
         $combo
         </span>
       </a>
       $backs
+      $emcee
       $slot
     </h1>
     """
@@ -83,12 +106,16 @@ priv fn info_box(p: HeatPage) -> http.SafeHtml {
         </div>
         """
     } else { html.empty() }
+    let dragging = if p.style != "emcee" && p.style != "radio" && p.solo is .None {
+        html"<li>Dragging an entry back to the unlabelled box at the right returns the participant to the unscored state.</li>"
+    } else { html.empty() }
     html"""
     $errors
     <div data-controller="info-box">
       <div class="info-button top-2">&#x24D8;</div>
       <ul class="info-box">
         <li>${raw(p.scoring_instructions)}</li>
+        $dragging
         <li>${p.navigation_instructions}</li>
         <li>Clicking on the heat information at the top center of the page will return you to the heat list where you can quickly scroll and select a different heat.</li>
       </ul>
@@ -234,6 +261,221 @@ priv fn feedback_row(s: Settings, p: HeatPage, row: HeatRow, ballroom: bool) -> 
     """
 }
 
+priv fn start_heat_button(p: HeatPage) -> http.SafeHtml {
+    if p.style == "emcee" && p.start_button {
+        html"""
+        <div class="text-center mt-2">
+          <button data-action="click->score#startHeat" data-score-target="startButton" class="btn-green text-sm">
+            Start Heat
+          </button>
+        </div>
+        """
+    } else { html.empty() }
+}
+
+/// `_solo_heat`: who is dancing, and the judge's comments and score; or for the emcee, the song.
+priv fn solo_heat(p: HeatPage, x: SoloInfo) -> http.SafeHtml {
+    let middle = if p.style == "emcee" {
+        let song = if x.song.trim() == "" { html.empty() } else {
+            html"""
+            <div class="mb-4">
+            <div><b >Song</b>: ${x.song}</div>
+            </div>
+            """
+        }
+        let artist = if x.artist.trim() == "" { html.empty() } else {
+            html"""
+            <div class="mb-4">
+            <div><b >Artist</b>: ${x.artist}</div>
+            </div>
+            """
+        }
+        html"$song\n$artist"
+    } else {
+        let score = if x.out_of_100 {
+            html"""
+            <b>Score:</b>
+            <input disabled data-score-target="score" value="${x.result}" type="number" min="0" max="100"
+              class="border-2 border-black invalid:border-red-600 w-40 h-24 text-6xl text-center"/>
+            """
+        } else {
+            let titles = ["Technique", "Execution", "Presentation", "Showmanship"]
+            let names = ["technique", "execution", "poise", "showmanship"]
+            let cells: Vec<http.SafeHtml> = []
+            for i in 0..4u64 {
+                cells.push(html"""
+                <div>
+                <div class="text-center">${titles[i]}</div>
+                <input disabled data-score-target="score" name="${names[i]}" value="${x.parts[i]}" type="number" min="0" max="25"
+                  class="border-2 border-black invalid:border-red-600 w-32 h-24 text-6xl text-center"/>
+                </div>
+                """)
+            }
+            html"""
+            <div class="grid grid-cols-4 gap-2">
+            $cells
+            </div>
+            """
+        }
+        html"""
+        <label><b>Comments:</b></label>
+        <textarea disabled data-score-target="comments" data-heat="${x.heat_id}"
+          class="grow block shadow rounded-md border border-gray-200 outline-none px-3 py-2 mt-2 w-full"
+        >${x.comments}</textarea>
+
+        <div>
+        <div class="float-right mt-4">
+        $score
+        </div>
+        <div class="clear-both"></div>
+        </div>
+        """
+    }
+    html"""
+    <div class="grow mx-auto md:w-2/3 w-full flex flex-col text-xl">
+    <div class="hidden text-red-600 text-4xl" data-score-target="error"></div>
+
+    <div class="mb-4">
+    <div class="float-right"><b>Studio</b>: ${x.studio}</div>
+    <div><b >Level</b>: ${x.level}</div>
+    <div class="clear-both"></div>
+    </div>
+
+    <div class="mb-4"><span><b>Names</b>:&nbsp;</span><span>${x.names}</span></div>
+
+    $middle
+
+    ${start_heat_button(p)}
+
+    </div>
+    """
+}
+
+/// What `_rank_heat` shows, on the heat page and after a couple is dragged to a new rank.
+pub struct RankView {
+    pub judge: i64,
+    pub slot: Option<i64>,
+    pub lead_follow: bool,
+    pub ranks: Vec<RankRow>,
+    pub splits: Vec<(i64, str, Vec<RankRow>)>,
+}
+
+/// `_rank_heat`: a final's couples in rank order, to be dragged into a new order; packed splits
+/// each get a table of their own.
+pub fn rank_heat(s: Settings, p: RankView, start: http.SafeHtml) -> http.SafeHtml {
+    let names = if p.lead_follow {
+        html"<th class=\"text-left border-b-2 border-black\">Lead</th>\n<th class=\"text-left border-b-2 border-black\">Follow</th>"
+    } else {
+        html"<th class=\"text-left border-b-2 border-black\">Student</th>\n<th class=\"text-left border-b-2 border-black\">Instructor</th>"
+    }
+    let body = if p.splits.len() > 0 {
+        let tables: Vec<http.SafeHtml> = []
+        for sp in p.splits {
+            let rows: Vec<http.SafeHtml> = []
+            let index = 0i64
+            for r in sp.2 {
+                index = index + 1
+                let back = match r.back { .Some(b) => "$b", .None => "" }
+                rows.push(html"""
+                <tr class="hover:bg-yellow-200 cursor-move transition-colors duration-200" id="heat_${r.heat_id}"
+                    draggable="true"
+                    data-drag-id="${r.heat_id}"
+                    data-split-id="${sp.0}"
+                    data-rank="$index"
+                    ondragenter="this.classList.add('bg-blue-100')"
+                    ondragleave="this.classList.remove('bg-blue-100')"
+                    ondrop="this.classList.remove('bg-blue-100')">
+                  <td class="text-2xl font-bold px-2">$index</td>
+                  <td class="py-2 text-xl"><span>$back</span></td>
+                  <td>${r.first_name}</td>
+                  <td>${r.second_name}</td>
+                  <td>${r.studio}</td>
+                </tr>
+                """)
+            }
+            tables.push(html"""
+            <div class="mb-6 border-b-2 border-gray-300 pb-4">
+              <h3 class="text-lg font-bold mx-4 mb-2 bg-blue-100 px-2 py-1 rounded">${sp.1}</h3>
+              <table class="w-full table-auto border-separate border-spacing-y-1 px-4">
+              <thead>
+                <tr>
+                  <th class="text-left border-b-2 border-black">Rank</th>
+                  <th class="text-left border-b-2 border-black">Back</th>
+                  $names
+                  <th class="text-left border-b-2 border-black">Studio</th>
+                </tr>
+              </thead>
+              <tbody data-split-id="${sp.0}">
+              $rows
+              </tbody>
+              </table>
+            </div>
+            """)
+        }
+        html"$tables"
+    } else {
+        let rows: Vec<http.SafeHtml> = []
+        let index = 0i64
+        for r in p.ranks {
+            index = index + 1
+            let back = match r.back { .Some(b) => "$b", .None => "" }
+            rows.push(html"""
+            <tr class="hover:bg-yellow-200 cursor-move transition-colors duration-200" id="heat_${r.heat_id}"
+                draggable="true"
+                data-drag-id="${r.heat_id}"
+                data-rank="$index"
+                ondragenter="this.classList.add('bg-blue-100')"
+                ondragleave="this.classList.remove('bg-blue-100')"
+                ondrop="this.classList.remove('bg-blue-100')">
+              <td class="text-2xl font-bold px-2">$index</td>
+              <td class="py-2 text-xl"><span>$back</span></td>
+              <td>${r.first_name}</td>
+              <td>${r.second_name}</td>
+              <td>${r.subcat}</td>
+              <td>${r.studio}</td>
+            </tr>
+            """)
+        }
+        let empty = if p.ranks.len() == 0 {
+            html"<tr>\n<td colspan=\"5\"><p class=\"m-5\">No couples on the floor for this heat.</p></td>\n</tr>"
+        } else { html.empty() }
+        let rowspan_names = if p.lead_follow {
+            html"<th class=\"text-left border-b-2 border-black\" rowspan=\"2\">Lead</th>\n<th class=\"text-left border-b-2 border-black\" rowspan=\"2\">Follow</th>"
+        } else {
+            html"<th class=\"text-left border-b-2 border-black\" rowspan=\"2\">Student</th>\n<th class=\"text-left border-b-2 border-black\" rowspan=\"2\">Instructor</th>"
+        }
+        html"""
+        <table class="table-auto border-separate border-spacing-y-1 mx-4">
+        <thead>
+          <tr>
+            <th class="text-left border-b-2 border-black" rowspan="2">Rank</th>
+            <th class="text-left border-b-2 border-black" rowspan="2">Back</th>
+            $rowspan_names
+            <th class="text-left border-b-2 border-black" rowspan="2">Category</th>
+            <th class="text-left border-b-2 border-black" rowspan="2">Studio</th>
+          </tr>
+        </thead>
+        $rows
+        $empty
+        </table>
+        """
+    }
+    let slot = match p.slot { .Some(n) => "$n", .None => "" }
+    html"""
+    <div id="rank-heat-container" class="grow flex flex-col border-2 border-slate-400 overflow-y-auto">
+      <div class="grow flex flex-col border-2 border-slate-400 overflow-y-auto"
+           data-controller="drop"
+           data-drop-action="${s.base}/scores/${p.judge}/update-rank"
+           id="slot-$slot">
+      <div class="hidden text-red-600 text-4xl" data-score-target="error"></div>
+      $body
+      $start
+      </div>
+    </div>
+    </div>
+    """
+}
+
 priv fn table_heat(s: Settings, p: HeatPage) -> http.SafeHtml {
     let ballroom = p.ballroom_column
     let extra: i64 = if ballroom { 1 } else { 0 }
@@ -245,7 +487,12 @@ priv fn table_heat(s: Settings, p: HeatPage) -> http.SafeHtml {
     }
     let ballroom_th = if ballroom { html"<th class=\"text-left border-b-2 border-black\" rowspan=\"2\">Ballroom</th>" } else { html.empty() }
     let count = p.scores.len().to_i64()
-    let score_heads = if p.scoring == "#" {
+    let emcee = p.style == "emcee"
+    // Other styles than radio keep the marks by score, so the table finds none.
+    let radio = p.style == "radio"
+    let score_heads = if emcee {
+        html.empty()
+    } else if p.scoring == "#" {
         html"<th class=\"text-center border-b-2 border-black\">Score</th>"
     } else if p.callbacks is .Some && count > 0 {
         let cells: Vec<http.SafeHtml> = []
@@ -262,7 +509,7 @@ priv fn table_heat(s: Settings, p: HeatPage) -> http.SafeHtml {
     let lastassign = false
     let anyassign = false
     let last_ballroom: Option<str> = .None
-    let feedback = !(p.scoring == "1" || p.scoring == "G" || p.scoring == "#")
+    let feedback = !emcee && !(p.scoring == "1" || p.scoring == "G" || p.scoring == "#")
     for room in p.rooms {
         if room.1.len() == 0 { continue }
         let dance = room.1[0].dance_id
@@ -295,20 +542,23 @@ priv fn table_heat(s: Settings, p: HeatPage) -> http.SafeHtml {
                 html"<td class=\"${pad}text-xl\">$back_text</td>"
             }
             let ballroom_cell = if ballroom { html"<td class=\"${pad}text-center font-medium\">${name ?? "-"}</td>" } else { html.empty() }
-            let marks = if p.scoring == "#" {
+            let result = if radio { row.result.clone() } else { "" }
+            let marks = if emcee {
+                html.empty()
+            } else if p.scoring == "#" {
                 html"""
                 <td><div class="mx-auto text-center">
                   <input disabled data-score-target="score" class="text-center w-20 h-10 border-2 invalid:border-red-600" pattern="${raw(PATTERN)}"
-                    name="${row.heat_id}" value="${row.result}"%>
+                    name="${row.heat_id}" value="$result"%>
                 </div></td>
                 """
             } else if p.callbacks is .Some {
-                let checked = if row.result == "" { "" } else { " checked" }
-                html"<td class=\"text-center\"><input type=\"checkbox\" name=\"${row.heat_id}\" value=\"${row.result}\"${raw(checked)}></td>"
+                let checked = if result == "" { "" } else { " checked" }
+                html"<td class=\"text-center\"><input type=\"checkbox\" name=\"${row.heat_id}\" value=\"$result\"${raw(checked)}></td>"
             } else if !(p.scoring == "+" || p.scoring == "&" || p.scoring == "@") {
                 let cells: Vec<http.SafeHtml> = []
                 for sc in p.scores {
-                    let checked = if row.result == sc { " checked" } else { "" }
+                    let checked = if radio && row.result == sc { " checked" } else { "" }
                     cells.push(html"<td class=\"text-center\"><input type=\"radio\" disabled name=\"${row.heat_id}\" value=\"$sc\"${raw(checked)}></td>")
                 }
                 html"$cells"
@@ -325,7 +575,7 @@ priv fn table_heat(s: Settings, p: HeatPage) -> http.SafeHtml {
             </tr>
             """)
             if feedback { body.push(feedback_row(s, p, row, ballroom)) }
-            if p.judge_comments {
+            if p.judge_comments && !emcee {
                 body.push(html"""
                 <tr>
                   <td></td>
@@ -346,6 +596,7 @@ priv fn table_heat(s: Settings, p: HeatPage) -> http.SafeHtml {
             html"<tr>\n<td colspan=\"${5 + extra}\"><p class=\"m-5\">No couples on the floor for this heat.</p></td>\n</tr>"
         })
     }
+    let start = start_heat_button(p)
     html"""
     <div class="grow flex flex-col border-2 border-slate-400 overflow-y-auto">
     <div class="hidden text-red-600 text-4xl" data-score-target="error"></div>
@@ -362,6 +613,70 @@ priv fn table_heat(s: Settings, p: HeatPage) -> http.SafeHtml {
     </thead>
     $body
     </table>
+    $start
+    </div>
+    </div>
+    """
+}
+
+/// `_cards_heat`: a column for each mark, the couples' cards in the column of the mark they have,
+/// and the unmarked ones at the right. (The markup isn't balanced; it is as Rails has it.)
+priv fn cards_heat(p: HeatPage) -> http.SafeHtml {
+    let columns: Vec<http.SafeHtml> = []
+    for score in p.scores {
+        let open = if score == "" {
+            html"""
+            </div><div class="my-auto h-full max-w-[30%] min-w-[30%] border-2 border-slate-400
+               flex flex-col flex-wrap pl-4" data-score="$score">
+            """
+        } else {
+            html"<div class=\"flex flex-wrap border-2 h-full pl-4\" data-score=\"$score\">"
+        }
+        let cards: Vec<http.SafeHtml> = []
+        for card in p.cards {
+            if card.result != score { continue }
+            let lvl = card.level.clone()
+            let squeezed = card.subcat.replace(" ", "")
+            let (top, bottom) = match card.back {
+                .Some(b) => (html"""
+                    <span class="my-auto">
+                    <span class="font-bold text-xl">$b</span>
+                    <div class="hidden text-xs sm:block">$squeezed-$lvl</div>
+                    </span>
+                    <div class="hidden text-sm sm:block base-$lvl"><br>
+                    """, html.empty()),
+                .None => {
+                    let category = if card.category == "" { html.empty() } else { html"${card.category}<br>" }
+                    (html"<div class=\"my-auto\">", html"""
+                    <div class="hidden text-sm sm:block base-$lvl"><br>
+                    $category
+                    ${card.subcat}<br>
+                    $lvl</div>
+                    """)
+                }
+            }
+            cards.push(html"""
+            <div class='grid align-middle w-20 my-[1%] min-h-[12%] sm:min-h-[24%] mx-1 border-2 rounded-lg text-center head-$lvl' draggable="true" data-heat="${card.heat_id}" id="heat_${card.heat_id}">
+              $top
+              <span class="text-l my-auto">${card.first_name}
+              ${card.second_name}</span>
+              </div>
+              $bottom
+            </div>
+            """)
+        }
+        let close = if score != "" { html"</div>" } else { html.empty() }
+        columns.push(html"""
+        $open
+          <span class="order-2 ml-auto p-2">$score</span>
+          $cards
+        $close
+        """)
+    }
+    html"""
+    <div class="grow flex flex-col border-2 border-slate-400">
+    <div class="hidden text-red-600 text-4xl" data-score-target="error"></div>
+    $columns
     </div>
     </div>
     """

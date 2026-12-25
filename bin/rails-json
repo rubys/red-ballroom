@@ -20,6 +20,9 @@ index = File.join(ENV['RAILS_DB_VOLUME'], 'index.sqlite3')
 FileUtils.cp(File.join(showcase, 'db/index.sqlite3'), index) unless File.exist?(index)
 ActiveRecord::Base.logger = nil
 require_relative 'stable-sort'
+# Opening a final deals the ranks no one has yet in a random order; deal them in order, as this
+# app does when RED_BALLROOM_COMPARE is set.
+Array.prepend(Module.new { def shuffle(*) = dup })
 
 require_relative 'schema-check'
 SchemaCheck.run(showcase)
@@ -56,12 +59,16 @@ def render(path)
 end
 
 # Each request runs in a transaction that's rolled back: showing a final creates its scores, which
-# would change what later pages see, here and in this app.
+# would change what later pages see, here and in this app. KEEP_WRITES keeps them instead.
 responses = paths.to_h do |path|
   response = nil
-  ActiveRecord::Base.transaction do
+  if ENV['KEEP_WRITES']
     response = render(path)
-    raise ActiveRecord::Rollback
+  else
+    ActiveRecord::Base.transaction do
+      response = render(path)
+      raise ActiveRecord::Rollback
+    end
   end
   [path, response]
 end

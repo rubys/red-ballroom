@@ -1,7 +1,8 @@
 #!/usr/bin/env ruby
 # Compares the scoring writes in Rails and in this app, for many event databases: uploads
-# (POST /scores/:judge/batch), marks and comments (POST /scores/:judge/post) and feedback
-# (POST /scores/:judge/post-feedback).
+# (POST /scores/:judge/batch), marks and comments (POST /scores/:judge/post), feedback
+# (POST /scores/:judge/post-feedback) and ranks in finals (POST /scores/:judge/update-rank,
+# where both deal the ranks left in heat order rather than at random).
 #
 #   bin/compare-writes [--out DIR] DATABASE...
 #
@@ -118,6 +119,33 @@ def requests_for(db)
       post[{ heat: h.to_i, score: '' }]
     end
   end
+  # Couples dragged to new ranks in a final (which opening it first gives every couple).
+  semis = sql(db, <<~SQL)
+    SELECT DISTINCT heats.number, coalesce(parents.heat_length, dances.heat_length) FROM heats
+    JOIN dances ON dances.id = heats.dance_id
+    LEFT JOIN multis ON multis.dance_id = dances.id LEFT JOIN dances parents ON parents.id = multis.parent_id
+    WHERE heats.number >= 1 AND heats.category = 'Multi' AND (dances.semi_finals OR parents.semi_finals)
+    ORDER BY heats.number
+  SQL
+  if (number, length = semis.sample(random: rng))
+    on_floor = sql(db, "SELECT id, dance_id FROM heats WHERE number = #{number} ORDER BY id")
+    splits = on_floor.group_by(&:last)
+    slot = splits.values.map(&:length).max <= 8 ? 1 : length.to_i + 1
+    split = splits.values.max_by(&:length).map(&:first).map(&:to_i)
+    a, b, c = split.sample(3, random: rng)
+    rank = ->(body) { requests << ["/scores/#{judge}/update-rank", JSON.generate(body)] }
+    if a && b
+      rank[{ source: a, target: b, id: "slot-#{slot}", shift: false }]
+      rank[{ source: b.to_s, target: a.to_s, id: "slot-#{slot}" }]
+      rank[{ source: a, target: c || b, id: "slot-#{slot}" }]
+      rank[{ source: a, target: a, id: "slot-#{slot}" }]
+      rank[{ source: a, target: 99_999_999, id: "slot-#{slot}" }]
+      rank[{ source: b, target: a, id: 'rank-heat-container' }]
+    end
+    if splits.length > 1
+      rank[{ source: splits.values[0][0][0].to_i, target: splits.values[1][0][0].to_i, id: "slot-#{slot}" }]
+    end
+  end
   post[{ heat: 99_999_999, score: 'G' }]
   feedback[{ heat: heats.first }]
   requests << ['/scores/99999999/post', JSON.generate(heat: heats.first, score: 'G')]
@@ -179,7 +207,8 @@ ARGV.each do |original|
 
   port = free_port
   dir = Dir.mktmpdir('showcase-run')
-  pid = spawn({ 'DATABASE' => blood_db, 'PORT' => port.to_s, 'RAILS_APP_DB' => name, 'SHOWCASE_HEAD' => '/nonexistent' },
+  pid = spawn({ 'DATABASE' => blood_db, 'PORT' => port.to_s, 'RAILS_APP_DB' => name, 'SHOWCASE_HEAD' => '/nonexistent',
+    'RED_BALLROOM_COMPARE' => 'writes' },
     binary, chdir: dir, out: File::NULL, err: File.join(work, "#{name}.blood.log"))
   50.times { break if (TCPSocket.new('127.0.0.1', port).close rescue nil) || false; sleep 0.05 }
 
@@ -195,9 +224,21 @@ ARGV.each do |original|
         next
       end
       next unless theirs['status'] == 200
-      a = untimed(JSON.parse(theirs['body']))
-      b = untimed(JSON.parse(res.body))
-      failures << "#{path} #{i}: Rails #{a.to_json[0, 300]}\n    Blood #{b.to_json[0, 300]}" unless a == b
+      # update-rank answers with a Turbo Stream, compared as text.
+      a, b = begin
+        [untimed(JSON.parse(theirs['body'])), untimed(JSON.parse(res.body))]
+      rescue JSON::ParserError
+        [theirs['body'], res.body.force_encoding('utf-8')].map { |t| t.gsub(/\s+/, ' ').gsub(/\s*(<|>)\s*/, '\\1') }
+      end
+      next if a == b
+      if a.is_a?(String)
+        stem = File.join(out, "#{name}-#{i}")
+        File.write("#{stem}.rails.html", a.gsub('><', ">\n<"))
+        File.write("#{stem}.blood.html", b.gsub('><', ">\n<"))
+        failures << "#{path} #{i}: differs: diff #{stem}.rails.html #{stem}.blood.html"
+      else
+        failures << "#{path} #{i}: Rails #{a.to_json[0, 300]}\n    Blood #{b.to_json[0, 300]}"
+      end
     end
   rescue => e
     failures << "#{e.class}: #{e.message}"

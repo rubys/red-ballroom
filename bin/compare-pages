@@ -48,11 +48,30 @@ def paths_for(db)
   multis.sample(3, random: rng).each { |n| (1..4).each { |slot| heats << "heat/#{shown[n]}/#{slot}" } }
   heats << "heat/#{shown[(numbers.last || 0) + 1]}"
   pages = judges.reject { |j| j == '0' }.sample(3, random: rng).flat_map { |j| heats.map { |h| "/scores/#{j}/#{h}" } }
+  # Every slot of every multi-dance with semi-finals, semi-final and final, for one judge.
+  semis = sql(db, <<~SQL)
+    SELECT DISTINCT heats.number, coalesce(parents.heat_length, dances.heat_length) FROM heats
+    JOIN dances ON dances.id = heats.dance_id
+    LEFT JOIN multis ON multis.dance_id = dances.id LEFT JOIN dances parents ON parents.id = multis.parent_id
+    WHERE heats.number >= 1 AND heats.category = 'Multi' AND (dances.semi_finals OR parents.semi_finals)
+    ORDER BY heats.number
+  SQL
+  judge = judges.reject { |j| j == '0' }.first
+  if judge
+    semis.map { |row| row.split('|') }.each do |number, length|
+      (1..[2 * length.to_i, 1].max).each { |slot| pages << "/scores/#{judge}/heat/#{shown[number.to_f]}/#{slot}" }
+    end
+    pages.uniq!
+  end
+  # The cards and emcee styles, for the first of those judges.
+  pages += pages.take(heats.length).flat_map { |p| ["#{p}?style=cards", "#{p}?style=emcee"] }
   lists + pages + (numbers.first ? ["/scores/999999/heat/#{shown[numbers.first]}"] : [])
 end
 
 def normalize(html)
   body = html[%r{<body.*</body>}m] or return 'no <body>'
+  # The emcee's song is a link Rails signs; only that there is one is compared.
+  body = body.gsub(/<source src=\S+/, '<source src=SONG')
   body.gsub('&#x27;', '&#39;').gsub(/\s+/, ' ').gsub(/\s*(<|>)\s*/, '\\1')
 end
 
@@ -62,6 +81,7 @@ def free_port
 end
 
 totals = Hash.new(0)
+not_yet = Hash.new(0)
 started = Time.now
 ARGV.each_with_index do |original, index|
   name = File.basename(original, '.sqlite3')
@@ -86,7 +106,8 @@ ARGV.each_with_index do |original, index|
 
   port = free_port
   dir = Dir.mktmpdir('showcase-run')
-  pid = spawn({ 'DATABASE' => db, 'PORT' => port.to_s, 'RAILS_APP_DB' => name, 'SHOWCASE_HEAD' => '/nonexistent', 'RAILS_LOCALE' => locale },
+  pid = spawn({ 'DATABASE' => db, 'PORT' => port.to_s, 'RAILS_APP_DB' => name, 'SHOWCASE_HEAD' => '/nonexistent', 'RAILS_LOCALE' => locale,
+    'RED_BALLROOM_COMPARE' => '1' },
     binary, chdir: dir, out: File::NULL, err: File.join(work, "#{name}.blood.log"))
   50.times { break if (TCPSocket.new('127.0.0.1', port).close rescue nil) || false; sleep 0.05 }
 
@@ -99,6 +120,7 @@ ARGV.each_with_index do |original, index|
       end
       if res.code == '501'
         totals['not yet'] += 1
+        not_yet[res.body] += 1
         next
       end
       if res.code.to_i != response['status']
@@ -136,6 +158,7 @@ ARGV.each_with_index do |original, index|
   end
 end
 puts "not drawn yet (501): #{totals['not yet']}"
+not_yet.sort_by { |_, n| -n }.each { |what, n| puts "  #{n} #{what}" }
 puts "databases: #{totals['databases']}, matched: #{totals['matched']}, mismatched: #{totals['mismatched']}, " \
   "Rails failed: #{totals['rails failed']}, responses compared: #{totals['responses']}, #{(Time.now - started).round}s"
 exit(totals['mismatched'].zero? && totals['rails failed'].zero? ? 0 : 1)

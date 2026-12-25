@@ -81,8 +81,7 @@ In a browser (headless Chrome), a judge enters a mark online, then another offli
 waits in the app, which says "Offline - score queued", until the connection returns and it is
 uploaded. Rails and this app behave the same, step for step.
 
-The judges' online pages, which don't need the app's JavaScript, are next. The heat list and the
-heat page in the table style are done:
+The judges' online pages, which don't need the app's JavaScript, are done too:
 
 | Route | In showcase |
 |---|---|
@@ -90,7 +89,8 @@ heat page in the table style are done:
 | `POST /scores/:judge/sort` | `scores#sort`: the judge's sort order, back number or level |
 | `POST /people/:id/show_assignments` | `people#show_assignments`: whether the judge's own couples come first, alone or in sort order |
 | `GET /scores/:judge/heat/:heat` | `scores#heat`: one heat's couples, by ballroom, with the judge's marks as radio buttons or checkboxes, feedback grids, comments, assignments and links to the previous and next heats |
-| `GET /scores/:judge/heat/:heat/:slot` | the same for one dance of a multi-dance heat, including semi-finals that call couples back |
+| `GET /scores/:judge/heat/:heat/:slot` | the same for one dance of a multi-dance heat, including semi-finals that call couples back and finals ranked by dragging |
+| `POST /scores/:judge/update-rank` | `scores#update_rank`: a couple dragged to a new rank in a final; the redrawn ranks come back as a Turbo Stream |
 
 `bin/compare-pages` compares the heat list for every judge in every database, plain and in the
 emcee, recordings and cards styles. Of 766 databases, Rails can render 642, and all of them match:
@@ -104,15 +104,28 @@ and judge assignments with each couple's back number coloured. Comparing it foun
 showcase, since fixed there (showcase 2f463af7): a fractional solo heat broke every heat page for a
 judge who reviews only even or odd solos; a solo such a judge doesn't review, opened directly, had
 no place in the navigation; and with category scoring the feedback grids didn't show the student's
-marks. This app matches the fixed behaviour. Cards, finals ranked by dragging, solos and the emcee
-view answer 501 for now.
+marks. This app matches the fixed behaviour.
 
-The last full run of `bin/compare-pages`, heat lists plus heat pages for up to three judges (the
-first and last heats, a random dozen, fractional and multi-dance heats with each slot, and a heat
-past the end) found no differences: 708 databases, 22,427 responses, 1,741 of them 501. Rails
-refuses the other 58 because they predate columns in showcase's schema; 21 of those are empty.
-`bin/compare-json` over the same 708 also matches, 5,130 responses. In a browser, a mark clicked
-on a heat page is saved and `>>` goes to the next heat.
+The heat page also draws solos (dancers and formations, comments, a score out of 100 or in four
+parts), the cards style (a column per mark to drag couples into), the emcee's view (couples on the
+floor, the dance's song, a Start Heat button), and finals: the couples called back from the
+semi-final, by the most callbacks, and each split of a packed heat on its own. Opening a final
+gives every couple the judge hasn't ranked a rank that is left, at random, and keeps it, as Rails
+does. Comparing pages, both deal those ranks in heat order instead (`RED_BALLROOM_COMPARE`, and
+`Array#shuffle` returning the array in `bin/rails-json` and `bin/rails-post`). The cards style
+answers 500 under category scoring, as showcase does: its `dom_id` can't name the stand-in for a
+student.
+
+The last full runs found no differences. `bin/compare-pages`, heat lists plus heat pages for up to
+three judges (the first and last heats, a random dozen, fractional and multi-dance heats with each
+slot, a heat past the end, the cards and emcee styles for one judge, and every slot of every
+multi-dance with semi-finals): 706 databases, 39,111 responses, none of them 501. Rails refuses the
+other 51 because they predate columns in showcase's schema. `bin/compare-json` over the same 706
+matches, 5,118 responses, and `bin/compare-writes`, now with ranks dragged in a final, matches in
+all 446 events with judges and heats, 11,768 requests. `bin/compare-finals` has every judge open
+every final slot in the 17 events with multi-dance semi-finals, keeping the ranks both apps write:
+2,354 pages and about 10,600 scores written or removed, all alike. In a browser, a mark clicked on a
+heat page is saved and `>>` goes to the next heat.
 
 Not yet: the heat list's QR code, which needs a QR encoder, and the warning showcase gives old
 browsers (status 426).
@@ -226,5 +239,9 @@ to Blood Red, then put its commit back in `rev` and run `blood pkg lock`.
   before the event.
 - Couples who tie on back number keep their order on the heat page. Ruby's `sort_by` does that for
   up to 16 couples; past 16 its order is its quicksort's.
+- The emcee's song links to `/songs/:id/file`, which this app doesn't serve yet; Rails signs a
+  link to the file in Active Storage. `bin/compare-pages` compares only that there is a link.
+- A rank dragged from a heat that doesn't exist answers 501; Rails would rank the unscheduled
+  heats (number 0) as a final.
 - The heat page's CSRF meta tags are there for showcase's scripts, which read them; the token is
   empty, since changes are checked by `Sec-Fetch-Site`.

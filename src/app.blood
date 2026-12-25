@@ -25,6 +25,7 @@ priv const SORT_SCORES: u32 = 9
 priv const SHOW_ASSIGNMENTS: u32 = 10
 priv const HEAT: u32 = 11
 priv const HEAT_SLOT: u32 = 12
+priv const UPDATE_RANK: u32 = 13
 
 pub layer Showcase(s: Settings): red.Site needs { red.Cable, sql.Db, std.sys.Clock, std.sys.Fs } {
     fn draw(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -46,6 +47,7 @@ pub layer Showcase(s: Settings): red.Site needs { red.Cable, sql.Db, std.sys.Clo
         red.route(mut b, .Post, "/people/{id}/show_assignments", SCORES, SHOW_ASSIGNMENTS)?
         red.route(mut b, .Get, "/scores/{judge}/heat/{heat}", SCORES, HEAT)?
         red.route(mut b, .Get, "/scores/{judge}/heat/{heat}/{slot}", SCORES, HEAT_SLOT)?
+        red.route(mut b, .Post, "/scores/{judge}/update-rank", SCORES, UPDATE_RANK)?
     }
 
     fn act(c: red.Context) -> http.Response fails { sql.Error, std.NotFound } {
@@ -64,6 +66,7 @@ pub layer Showcase(s: Settings): red.Site needs { red.Cable, sql.Db, std.sys.Clo
                 .Custom(n) if n == SHOW_ASSIGNMENTS => show_assignments(c, s)?,
                 .Custom(n) if n == HEAT => heat_page(c, s, false)?,
                 .Custom(n) if n == HEAT_SLOT => heat_page(c, s, true)?,
+                .Custom(n) if n == UPDATE_RANK => update_rank(c, s)?,
                 _ => fail std.NotFound {},
             }
         }

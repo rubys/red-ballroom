@@ -1,0 +1,391 @@
+/// A multi-dance final: which couples were called back from the semi-final, and the ranks this
+/// judge has them in. `scores#heat` deals the couples that have no rank yet the ranks left over,
+/// in a random order, and keeps them, so opening a final writes scores. (`determine_callbacks`,
+/// `Heat.rank_callbacks`, `final_scores_single` and `final_scores_by_split`.)
+namespace showcase
+
+/// What opening a final changes: scores taken away, ranks given to scores already there, and new
+/// scores.
+pub struct RankChanges {
+    pub removed: Vec<i64>,
+    /// A score's id and its new value.
+    pub updated: Vec<(i64, str)>,
+    /// A heat and the rank it gets.
+    pub created: Vec<(i64, str)>,
+}
+
+priv fn heat_in(heats: Vec<ListedHeat>, id: i64) -> Option<ListedHeat> {
+    for h in heats { if h.id == id { return .Some(h.clone()) } }
+    .None
+}
+
+/// A rank as Ruby's `to_i` reads a score's value; none is 0.
+priv fn rank_of(value: Option<str>) -> i64 {
+    match value { .Some(v) => leading_integer(v), .None => 0 }
+}
+
+/// `determine_callbacks`: every couple, if there are no more than eight; otherwise those with the
+/// most callbacks across the heat (any judge, any semi-final slot), a whole group of couples with
+/// the same count at a time, while they fit in eight.
+pub fn called_back(t: Tables, in_number: Vec<ListedHeat>, subjects: Vec<ListedHeat>, heat_length: Option<i64>) -> Vec<i64> {
+    if subjects.len() <= 8 { return subjects.map({ h => h.entry_id }) }
+    // `value: 1..` on a string column: SQLite compares the text with `'1'`.
+    let counts: Vec<(i64, i64)> = []
+    for r in t.scores {
+        let .Some(heat_id) = r.heat_id else { continue }
+        // `slot: ..heat_length`; with no heat length, any slot.
+        if heat_length is .Some(hl) {
+            let .Some(sl) = r.slot else { continue }
+            if sl > hl { continue }
+        }
+        let .Some(v) = r.value.clone() else { continue }
+        if v < "1" { continue }
+        let .Some(h) = heat_in(in_number, heat_id) else { continue }
+        let found = false
+        for i in 0..counts.len() {
+            if counts[i].0 == h.entry_id { counts[i] = (h.entry_id, counts[i].1 + 1); found = true; break }
+        }
+        if !found { counts.push((h.entry_id, 1)) }
+    }
+    let out: Vec<i64> = []
+    let done: Vec<i64> = []
+    while true {
+        // The highest count not yet taken, and every couple with it.
+        let best = 0i64
+        for c in counts { if !done.any({ d => d == c.1 }) && c.1 > best { best = c.1 } }
+        if best == 0 { break }
+        done.push(best)
+        let group = counts.filter({ c => c.1 == best })
+        if out.len() + group.len() > 8 { break }
+        for c in group { out.push(c.0) }
+    }
+    out
+}
+
+/// Ranks for one competition: the judge's scores for it (`scope`, in id order) that still name a
+/// couple in it and a rank within it are kept, the couples without one (`pending`, shuffled
+/// unless comparing with Rails) get the ranks no one has, and the result is each score's heat
+/// and rank, in rank order. `by_entry` matches scores to couples by entry, as a single final
+/// does, rather than by heat.
+pub fn rank_competition(
+    scope: Vec<ScoreRow>, in_number: Vec<ListedHeat>, subjects: Vec<ListedHeat>, by_entry: bool,
+    shuffle: bool, seed: u64, mut changes: RankChanges,
+) -> Vec<(i64, i64)> {
+    let count = subjects.len().to_i64()
+    let kept: Vec<(i64, i64)> = []
+    let left: Vec<ScoreRow> = []
+    for r in scope {
+        let heat_id = r.heat_id ?? 0
+        let wanted = if by_entry {
+            let entry = match heat_in(in_number, heat_id) { .Some(h) => h.entry_id, .None => -1 }
+            subjects.any({ h => h.entry_id == entry })
+        } else { subjects.any({ h => h.id == heat_id }) }
+        if !wanted { changes.removed.push(r.id); continue }
+        left.push(r.clone())
+        let rank = rank_of(r.value.clone())
+        if rank <= count { kept.push((heat_id, rank)) }
+    }
+    let pending: Vec<ListedHeat> = []
+    for h in subjects {
+        let has = if by_entry {
+            kept.any({ k => match heat_in(in_number, k.0) { .Some(x) => x.entry_id == h.entry_id, .None => false } })
+        } else { kept.any({ k => k.0 == h.id }) }
+        if !has { pending.push(h.clone()) }
+    }
+    if shuffle {
+        let rng = std.rand.seeded(seed)
+        let i = pending.len()
+        while i > 1 {
+            let j = rng.below(i)
+            i = i - 1
+            let x = pending[i].clone()
+            pending[i] = pending[j].clone()
+            pending[j] = x
+        }
+    }
+    let ranks: Vec<i64> = []
+    for r in 1..count + 1 { if !kept.any({ k => k.1 == r }) { ranks.push(r) } }
+    let ordered: Vec<(i64, i64)> = kept.clone()
+    for i in 0..pending.len() {
+        let h = pending[i].clone()
+        // `nil.to_s`: more couples than ranks left leaves the rest with an empty value.
+        let value = if i < ranks.len() { "${ranks[i]}" } else { "" }
+        // `find_or_create_by(judge:, heat:, slot:)`.
+        let existing: Option<i64> = .None
+        for r in left { if existing is .None && r.heat_id == .Some(h.id) { existing = .Some(r.id) } }
+        match existing {
+            .Some(id) => changes.updated.push((id, value.clone())),
+            .None => changes.created.push((h.id, value.clone())),
+        }
+        ordered.push((h.id, rank_of(.Some(value))))
+    }
+    ordered.sort_by { a, b => a.1.cmp(b.1) }
+    ordered
+}
+
+/// A final's couples, as `final_scores` finds them.
+pub struct FinalOrder {
+    /// The couples in rank order (`final_scores.map(&:heat).uniq`).
+    pub ranked: Vec<ListedHeat>,
+    /// Each score's heat and rank, in rank order (`final_scores`).
+    pub scores: Vec<(i64, i64)>,
+    /// The couples called back, in heat order (`@subjects` once callbacks are chosen).
+    pub called: Vec<ListedHeat>,
+    /// With packed splits, each split's dance and name, in dance order (`@splits`).
+    pub splits: Vec<(i64, str)>,
+}
+
+/// `final_scores`: the couples called back to a final, and the ranks this judge has them in,
+/// dealing out the ranks left to the couples without one.
+pub fn final_order(
+    t: Tables, data: AgendaData, heats: Vec<ListedHeat>, judge: i64, slot: Option<i64>, heat_length: Option<i64>,
+    deal_in_order: bool, seed: u64, mut changes: RankChanges,
+) -> FinalOrder needs { sql.Db } fails { sql.Error } {
+    let ids = unique(heats.map({ h => h.dance_id ?? 0 }))
+    let mine = t.scores.filter({ r => r.judge_id == judge && r.slot == slot })
+    let ranked: Vec<ListedHeat> = []
+    let scores: Vec<(i64, i64)> = []
+    let splits: Vec<(i64, str)> = []
+    let called = heats.clone()
+    if ids.len() > 1 && heats.len() > 0 && (heats[0].category ?? "") == "Multi" {
+        // Packed splits, each its own competition.
+        let largest = 0u64
+        for d in ids { let k = heats.filter({ h => h.dance_id == .Some(d) }).len(); if k > largest { largest = k } }
+        if largest > 8 {
+            for d in ids {
+                let split = called.filter({ h => h.dance_id == .Some(d) })
+                if split.len() > 8 {
+                    let chosen = called_back(t, heats, split, heat_length)
+                    called = called.filter({ h => h.dance_id != .Some(d) || chosen.any({ e => e == h.entry_id }) })
+                }
+            }
+        }
+        // In dance order.
+        let order = unique(called.map({ h => h.dance_id ?? 0 }))
+        order.sort_by { a, b => dance_order(data, a).cmp(dance_order(data, b)) }
+        for d in order {
+            let split = called.filter({ h => h.dance_id == .Some(d) })
+            let scope = mine.filter({ r => split.any({ h => r.heat_id == .Some(h.id) }) })
+            for x in rank_competition(scope, heats, split, false, !deal_in_order, seed + d.to_u64(), mut changes) { scores.push(x) }
+            let level = sql.query_as<Name>("SELECT name FROM multi_levels WHERE dance_id = ? ORDER BY id LIMIT 1", [sql.int(d)])?
+            let name = if level.len() > 0 { (level[0].name ?? "").clone() } else {
+                match find_dance(data.dances, d) { .Some(i) => (data.dances[i].name ?? "").clone(), .None => "" }
+            }
+            splits.push((d, name))
+        }
+    } else {
+        let chosen = called_back(t, heats, heats, heat_length)
+        called = heats.filter({ h => chosen.any({ e => e == h.entry_id }) })
+        let scope = mine.filter({ r => heats.any({ h => r.heat_id == .Some(h.id) }) })
+        scores = rank_competition(scope, heats, called, true, !deal_in_order, seed, mut changes)
+    }
+    for x in scores {
+        if !ranked.any({ h => h.id == x.0 }) { if heat_in(heats, x.0) is .Some(h) { ranked.push(h) } }
+    }
+    FinalOrder { ranked, scores, called, splits }
+}
+
+priv fn dance_order(data: AgendaData, dance: i64) -> i64 {
+    match find_dance(data.dances, dance) { .Some(i) => data.dances[i].position ?? 0, .None => 0 }
+}
+
+/// Keeps what opening a final changed: in the database, unless being compared with Rails pages
+/// (whose requests are rolled back), and in `scores`, which the rest of the page reads. Each
+/// change's time goes in `stamps`, for the live-scores pages to hear about, as Rails' callbacks
+/// tell them.
+pub fn keep_ranks(s: Settings, scores: Vec<ScoreRow>, judge: i64, slot: Option<i64>, changes: RankChanges, mut stamps: Vec<str>) -> Vec<ScoreRow> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let out: Vec<ScoreRow> = []
+    let next_id = 1i64
+    for r in scores { if r.id >= next_id { next_id = r.id + 1 } }
+    for r in scores {
+        if changes.removed.any({ id => id == r.id }) {
+            if s.keep_ranks { let _ = sql.exec("DELETE FROM scores WHERE id = ?", [sql.int(r.id)])? }
+            if r.value is .Some || r.comments is .Some || r.good is .Some || r.bad is .Some { stamps.push(red.db_now()) }
+            continue
+        }
+        let row = r.clone()
+        for u in changes.updated {
+            if u.0 == r.id {
+                let now = red.db_now()
+                if s.keep_ranks {
+                    let _ = sql.exec("UPDATE scores SET value = ?, updated_at = ? WHERE id = ?", [sql.text(u.1), sql.text(now), sql.int(r.id)])?
+                }
+                row.value = .Some(u.1.clone())
+                row.updated_at = .Some(now.clone())
+                stamps.push(now)
+            }
+        }
+        out.push(row)
+    }
+    for c in changes.created {
+        let now = red.db_now()
+        let slot_val = match slot { .Some(v) => sql.int(v), .None => sql.null() }
+        let id = if !s.keep_ranks { next_id } else {
+            sql.returning_one<NewId>(
+                "INSERT INTO scores (judge_id, heat_id, slot, value, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
+                [sql.int(judge), sql.int(c.0), slot_val, sql.text(c.1), sql.text(now), sql.text(now)])?.id
+        }
+        next_id = id + 1
+        out.push(ScoreRow {
+            id, heat_id: .Some(c.0), judge_id: judge, person_id: .None, value: .Some(c.1.clone()),
+            good: .None, bad: .None, comments: .None, slot, created_at: .Some(now.clone()), updated_at: .Some(now.clone()),
+        })
+        stamps.push(now)
+    }
+    out
+}
+
+// ---- dragging a couple to a new rank ------------------------------------------------------------
+
+@derive(sql.Row, Eq, Show)
+priv struct RankHeat { id: i64, number: Option<f64>, dance_id: Option<i64> }
+
+/// What a drag changed, and what to draw after it.
+priv struct Reranked {
+    view: RankView,
+    stamps: Vec<str>,
+}
+
+/// `POST /scores/:judge/update-rank`, `scores#update_rank`: the couple in heat `source` was dropped
+/// on the one in heat `target`; it takes that rank and the couples between move one place
+/// toward the one it left. The final's ranks are found as opening it does (dealing out any
+/// missing), and the redrawn `_rank_heat` comes back as a Turbo Stream. `id`, the list's element
+/// id, names the slot (`slot-2`).
+pub fn update_rank(c: red.Context, s: Settings) -> http.Response needs { red.Cable, sql.Db, std.sys.Clock } fails { sql.Error, std.NotFound } {
+    let judge = request_judge(c)?
+    let body: std.json.Value = std.json.decode<std.json.Value>(c.body()) ?? std.json.Value.Null
+    let source = match member(body, "source") { .Some(v) => ruby_to_i(v), .None => 0 }
+    let target = match member(body, "target") { .Some(v) => ruby_to_i(v), .None => 0 }
+    let slot: Option<i64> = match member(body, "id") { .Some(v) => if v is .Str { value } { slot_of(value) } else { .None }, .None => .None }
+    let from = sql.query_opt<RankHeat>("SELECT id, number, dance_id FROM heats WHERE id = ?", [sql.int(source)])?
+    let to = sql.query_opt<RankHeat>("SELECT id, number, dance_id FROM heats WHERE id = ?", [sql.int(target)])?
+    // Not across packed splits: nothing happens.
+    if from is .Some(f) && to is .Some(t) && f.dance_id != t.dance_id { return http.Response.text(200, "").with_content_type("text/html") }
+    let .Some(f) = from.clone() else { return http.Response.text(501, "Not yet: update-rank from no heat (Rails ranks the unscheduled heats)") }
+    let number = f.number ?? 0.0
+    let seed = std.sys.Clock.wall().ns.to_u64()
+    let done = sql.tx_write(|mut tx: sql.Tx| -> Reranked {
+        let id: u64 = tx.id()
+        provide { sql.InTx(id) } {
+            rerank(s, judge, slot, number, f.clone(), target, seed)?
+        }
+    })?
+    if s.keep_ranks { for stamp in done.stamps { broadcast_update(s.db, stamp) } }
+    let view = red.turbo_stream("replace", "rank-heat-container", rank_heat(s, done.view, html.empty()))
+    http.Response.html(200, view).with_content_type("text/vnd.turbo-stream.html; charset=utf-8")
+}
+
+priv fn rerank(s: Settings, judge: i64, slot: Option<i64>, number: f64, from: RankHeat, target: i64, seed: u64) -> Reranked needs { sql.Db, std.sys.Clock } fails { sql.Error, std.NotFound } {
+    let event = heat_event()?
+    let listed = listed_heats()?
+    let heats = listed.filter({ h => h.number == number })
+    let t = tables()?
+    let data = agenda_data()?
+    let multis = sql.query_as<MultiChild>("SELECT parent_id, dance_id, slot FROM multis ORDER BY id", [])?
+    let dance_id = if heats.len() > 0 { heats[0].dance_id ?? 0 } else { 0 }
+    let heat_length = parent_heat_length(data, multis, dance_id)
+    let changes = RankChanges { removed: [], updated: [], created: [] }
+    let order = final_order(t, data, heats, judge, slot, heat_length, s.deal_in_order, seed, mut changes)?
+    let stamps: Vec<str> = []
+    t.scores = keep_ranks(s, t.scores, judge, slot, changes, mut stamps)?
+
+    // Each score's id, heat and rank, in rank order; with packed splits, only the dragged one's.
+    let scores: Vec<(i64, i64, i64)> = []
+    for x in order.scores {
+        let id = 0i64
+        for r in t.scores {
+            if r.judge_id == judge && r.heat_id == .Some(x.0) && r.slot == slot && rank_of(r.value.clone()) == x.1 && !scores.any({ y => y.0 == r.id }) { id = r.id; break }
+        }
+        scores.push((id, x.0, x.1))
+    }
+    let packed = order.splits.len() > 0
+    if packed {
+        let split = order.called.filter({ h => h.dance_id == from.dance_id })
+        scores = scores.filter({ x => split.any({ h => h.id == x.1 }) })
+    }
+
+    let subjects = order.called.clone()
+    let from_score = scores.filter({ x => x.1 == from.id })
+    let to_score = scores.filter({ x => x.1 == target })
+    if from_score.len() > 0 && to_score.len() > 0 {
+        let from_rank = from_score[0].2
+        let to_rank = to_score[0].2
+        let low = if from_rank > to_rank { to_rank } else { from_rank }
+        let high = if from_rank > to_rank { from_rank } else { to_rank }
+        let affected = scores.filter({ x => x.2 >= low && x.2 <= high })
+        let n = affected.len()
+        for i in 0..n {
+            // `rotate(1)` moving up, `rotate(-1)` moving down.
+            let k = if from_rank > to_rank { (i + 1) % n } else { (i + n - 1) % n }
+            let rank = affected[k].2
+            let value = "$rank"
+            for j in 0..t.scores.len() {
+                if t.scores[j].id != affected[i].0 { continue }
+                let row = t.scores[j].clone()
+                // `update!` writes only a change, but its callback tells the live-scores pages either way.
+                if row.value != .Some(value.clone()) {
+                    let now = red.db_now()
+                    if s.keep_ranks {
+                        let _ = sql.exec("UPDATE scores SET value = ?, updated_at = ? WHERE id = ?", [sql.text(value), sql.text(now), sql.int(row.id)])?
+                    }
+                    row.value = .Some(value.clone())
+                    row.updated_at = .Some(now)
+                }
+                stamps.push(opt(row.updated_at.clone()))
+                t.scores[j] = row
+            }
+            for j in 0..scores.len() { if scores[j].0 == affected[i].0 { scores[j] = (scores[j].0, scores[j].1, rank) } }
+        }
+        if !packed {
+            // `[score.value.to_i, score].sort`: by rank, then by id.
+            scores.sort_by { a, b => if a.2 != b.2 { a.2.cmp(b.2) } else { a.0.cmp(b.0) } }
+            subjects = []
+            for x in scores { if !subjects.any({ h => h.id == x.1 }) { if heat_in(heats, x.1) is .Some(h) { subjects.push(h) } } }
+        }
+    }
+
+    // With packed splits, the splits are found again, and each drawn in rank order.
+    let splits: Vec<(i64, str, Vec<RankRow>)> = []
+    if packed {
+        let again = RankChanges { removed: [], updated: [], created: [] }
+        let order2 = final_order(t, data, heats, judge, slot, heat_length, s.deal_in_order, seed, mut again)?
+        t.scores = keep_ranks(s, t.scores, judge, slot, again, mut stamps)?
+        for sp in order2.splits {
+            let members = order2.called.filter({ h => h.dance_id == .Some(sp.0) })
+            members.sort_by { a, b => first_rank(t.scores, judge, a.id, slot).cmp(first_rank(t.scores, judge, b.id, slot)) }
+            let rows: Vec<RankRow> = []
+            for h in members { rows.push(rank_row(t, data, event, h, false)?) }
+            splits.push((sp.0, sp.1.clone(), rows))
+        }
+    }
+    let combine = event.heat_range_cat == .Some(1)
+    let ranks: Vec<RankRow> = []
+    if !packed { for h in subjects { ranks.push(rank_row(t, data, event, h, combine)?) } }
+    Reranked {
+        view: RankView { judge, slot, lead_follow: event.column_order == .Some(1), ranks, splits },
+        stamps,
+    }
+}
+
+/// `id[/slot-(\d+)/, 1].to_i`: the first `slot-` followed by digits.
+priv fn slot_of(id: str) -> Option<i64> {
+    let parts = id.split("slot-")
+    for i in 1..parts.len() {
+        let digits = leading_digits(parts[i])
+        if digits != "" { return .Some(std.num.parse_i64(digits) ?? 0) }
+    }
+    .None
+}
+
+priv fn leading_digits(s: str) -> str {
+    let n = 0u64
+    while n < std.text.len(s) && std.text.byte(s, n) >= 48u8 && std.text.byte(s, n) <= 57u8 { n = n + 1 }
+    s[0..n].clone()
+}
+
+test "the slot a rank list is for" {
+    assert slot_of("slot-2") == .Some(2)
+    assert slot_of("slot-") == .None
+    assert slot_of("x-slot-slot-12") == .Some(12)
+    assert slot_of("rank") == .None
+}

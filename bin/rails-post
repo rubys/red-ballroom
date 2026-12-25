@@ -20,6 +20,9 @@ index = File.join(ENV['RAILS_DB_VOLUME'], 'index.sqlite3')
 FileUtils.cp(File.join(showcase, 'db/index.sqlite3'), index) unless File.exist?(index)
 ActiveRecord::Base.logger = nil
 require_relative 'stable-sort'
+# Ranking a final deals the ranks no one has yet in a random order; deal them in order, as this
+# app does when RED_BALLROOM_COMPARE is set.
+Array.prepend(Module.new { def shuffle(*) = dup })
 require_relative 'schema-check'
 SchemaCheck.run(showcase)
 

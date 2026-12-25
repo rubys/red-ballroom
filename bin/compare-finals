@@ -1,0 +1,143 @@
+#!/usr/bin/env ruby
+# Compares what opening finals writes, in Rails and in this app. Showing a multi-dance final
+# keeps a rank for every couple called back that the judge hasn't ranked yet, and takes away
+# scores for couples no longer in it; bin/compare-pages rolls those writes back, this keeps them.
+#
+#   bin/compare-finals [--out DIR] DATABASE...
+#
+# Each database is copied twice. Every judge opens every slot of every multi-dance heat with
+# semi-finals, in the same order, in Rails (bin/rails-json with KEEP_WRITES) and in this app
+# (RED_BALLROOM_COMPARE=writes); both deal the ranks left in heat order rather than at random.
+# Then the pages are compared as bin/compare-pages does, and the scores tables row by row, with
+# each timestamp only as changed or not.
+#
+# SHOWCASE names the showcase checkout (~/git/showcase); BLOOD_SHOWCASE this app's binary.
+require 'json'
+require 'net/http'
+require 'fileutils'
+require 'optparse'
+require 'socket'
+require 'tmpdir'
+
+here = File.expand_path('..', __dir__)
+showcase = ENV.fetch('SHOWCASE', File.expand_path('~/git/showcase'))
+binary = ENV.fetch('BLOOD_SHOWCASE', File.join(here, 'bin', 'showcase'))
+out = File.join(Dir.tmpdir, 'showcase-compare-finals')
+OptionParser.new { |o| o.on('--out DIR') { |d| out = d } }.parse!
+abort "usage: bin/compare-finals [--out DIR] DATABASE..." if ARGV.empty?
+work = File.join(out, 'work')
+FileUtils.mkdir_p(work)
+
+def sql(db, query)
+  IO.popen(['sqlite3', db, query], &:read).split("\n")
+end
+
+def paths_for(db)
+  shown = ->(n) { n.to_f == n.to_i ? n.to_i.to_s : n.to_s }
+  judges = sql(db, "SELECT id FROM people WHERE type = 'Judge' AND id > 0 ORDER BY id")
+  semis = sql(db, <<~SQL).map { |row| row.split('|') }
+    SELECT DISTINCT heats.number, coalesce(parents.heat_length, dances.heat_length) FROM heats
+    JOIN dances ON dances.id = heats.dance_id
+    LEFT JOIN multis ON multis.dance_id = dances.id LEFT JOIN dances parents ON parents.id = multis.parent_id
+    WHERE heats.number >= 1 AND heats.category = 'Multi' AND (dances.semi_finals OR parents.semi_finals)
+    ORDER BY heats.number
+  SQL
+  judges.flat_map do |judge|
+    semis.flat_map do |number, length|
+      (1..[2 * length.to_i, 1].max).map { |slot| "/scores/#{judge}/heat/#{shown[number.to_f]}/#{slot}" }
+    end
+  end.uniq
+end
+
+def normalize(html)
+  body = html[%r{<body.*</body>}m] or return 'no <body>'
+  body.gsub('&#x27;', '&#39;').gsub(/\s+/, ' ').gsub(/\s*(<|>)\s*/, '\\1')
+end
+
+SCORES = 'SELECT id, judge_id, heat_id, slot, value, comments, good, bad, person_id, created_at, updated_at FROM scores ORDER BY id'
+
+# Each score's columns, with its timestamps as whether they differ from the original's.
+def scores(db, original)
+  before = sql(original, SCORES).to_h { |row| [row.split('|', -1)[0], row.split('|', -1)] }
+  sql(db, SCORES).map do |row|
+    cols = row.split('|', -1)
+    was = before[cols[0]]
+    cols[0..8] + [was && was[9] == cols[9] ? 'same' : 'new', was && was[10] == cols[10] ? 'same' : 'new']
+  end
+end
+
+def free_port
+  s = TCPServer.new('127.0.0.1', 0)
+  s.addr[1].tap { s.close }
+end
+
+totals = Hash.new(0)
+started = Time.now
+ARGV.each do |original|
+  name = File.basename(original, '.sqlite3')
+  paths = paths_for(original)
+  next if paths.empty?
+  rails_db = File.join(work, "#{name}.rails.sqlite3")
+  blood_db = File.join(work, "#{name}.blood.sqlite3")
+  [rails_db, blood_db].each { |db| FileUtils.cp(original, db); FileUtils.rm_f(["#{db}-wal", "#{db}-shm"]) }
+
+  rails_json = File.join(work, "#{name}.rails.json")
+  ok = system({ 'ACCEPT' => 'text/html', 'KEEP_WRITES' => '1' }, File.join(__dir__, 'rails-json'), showcase, rails_db, rails_json, *paths,
+    chdir: showcase, out: File::NULL, err: File.join(work, "#{name}.rails.log"))
+  unless ok && File.exist?(rails_json)
+    totals['rails failed'] += 1
+    puts "#{name}: Rails failed (#{File.join(work, "#{name}.rails.log")})"
+    next
+  end
+  rails = JSON.parse(File.read(rails_json))
+  locale = rails.values.find { |r| r['status'] == 200 }.to_h['body'].to_s[/data-locale="([^"]+)"/, 1].to_s.tr('-', '_')
+
+  port = free_port
+  dir = Dir.mktmpdir('showcase-run')
+  pid = spawn({ 'DATABASE' => blood_db, 'PORT' => port.to_s, 'RAILS_APP_DB' => name, 'SHOWCASE_HEAD' => '/nonexistent',
+    'RAILS_LOCALE' => locale, 'RED_BALLROOM_COMPARE' => 'writes' },
+    binary, chdir: dir, out: File::NULL, err: File.join(work, "#{name}.blood.log"))
+  50.times { break if (TCPSocket.new('127.0.0.1', port).close rescue nil) || false; sleep 0.05 }
+
+  failures = []
+  begin
+    rails.each do |path, response|
+      totals['pages'] += 1
+      res = Net::HTTP.start('127.0.0.1', port, read_timeout: 120) { |http| http.get(path, 'Host' => 'showcase.test', 'Accept' => 'text/html') }
+      if res.code.to_i != response['status']
+        failures << [path, "status #{res.code} vs Rails #{response['status']}"]
+      elsif response['status'] == 200 && normalize(res.body.force_encoding('utf-8')) != normalize(response['body'])
+        failures << [path, 'page differs']
+      end
+    end
+  rescue => e
+    failures << ['-', "#{e.class}: #{e.message}"]
+  ensure
+    Process.kill('TERM', pid) rescue nil
+    Process.wait(pid) rescue nil
+    FileUtils.rm_rf(dir)
+  end
+
+  theirs = scores(rails_db, original)
+  mine = scores(blood_db, original)
+  changed = theirs.count { |row| row[9] == 'new' || row[10] == 'new' } + (sql(original, 'SELECT count(*) FROM scores')[0].to_i - theirs.length).abs
+  totals['scores written'] += changed
+  if theirs != mine
+    (theirs - mine).first(3).each { |row| failures << ['scores', "Rails has #{row.join('|')}"] }
+    (mine - theirs).first(3).each { |row| failures << ['scores', "this app has #{row.join('|')}"] }
+  end
+
+  totals['databases'] += 1
+  if failures.empty?
+    totals['matched'] += 1
+    FileUtils.rm_f([rails_db, blood_db, rails_json])
+  else
+    totals['mismatched'] += 1
+    puts "#{name}: #{failures.length} problem(s)"
+    failures.first(6).each { |path, what| puts "  #{path}: #{what}" }
+  end
+end
+puts "databases: #{totals['databases']}, matched: #{totals['matched']}, mismatched: #{totals['mismatched']}, " \
+  "Rails failed: #{totals['rails failed']}, pages: #{totals['pages']}, scores written or removed: #{totals['scores written']}, " \
+  "#{(Time.now - started).round}s"
+exit(totals['mismatched'].zero? && totals['rails failed'].zero? ? 0 : 1)
