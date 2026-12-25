@@ -18,6 +18,15 @@ point is to learn why. Claude wrote most of the code.
   Red to a commit.
 - **Blood** is the language. Problems found here go upstream as issues.
 
+The routes are one service in `src/app.blood`, `Routes`. Each of its operations names its method
+and path (`@red.get(path: "/scores/{judge}/heatlist")`), and `@derive(red.Routes)` writes the
+route table and the dispatch. The layer `Routes.Live` answers them, and its `needs` lists the
+services the actions use. A route without an answer doesn't compile. Blood can't keep a closure,
+and a function pointer can't use services, so a route can't hold its handler directly; a service
+and its layer are how Blood's own `@derive(http.Api)` binds them too. Red Ballroom doesn't use
+`http.Api` itself, because an operation's failures must implement `http.Status` (`sql.Error`
+doesn't) and come back as http's responses instead of the app's error pages.
+
 ## Status
 
 Phase 1, the current heat, is done:

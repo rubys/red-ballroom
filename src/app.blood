@@ -1,94 +1,111 @@
 /// Routes and the actions behind them.
 namespace showcase
 
-priv const EVENT: u32 = 1
+/// The routes, each with the operation that answers it (`Routes.Live`, below).
+@derive(red.Routes)
+pub service Routes {
+    @red.get(path: "/public/counter")
+    fn public_counter(c: red.Context) -> http.Response fails { sql.Error, std.NotFound }
 
-priv const COUNTER: u32 = 0
-priv const START_HEAT: u32 = 1
-priv const COUNTER_ART: u32 = 2
-// http wants a number of its own for each route, even two that do the same.
-priv const PUBLIC_COUNTER: u32 = 3
-priv const PUBLIC_HEATS: u32 = 4
-priv const OFFLINE_PAGE: u32 = 5
-priv const OFFLINE_CONFIG: u32 = 6
-priv const OFFLINE_DATA: u32 = 7
-priv const OFFLINE_CHANGES: u32 = 8
+    @red.get(path: "/event/counter")
+    fn event_counter(c: red.Context) -> http.Response fails { sql.Error, std.NotFound }
 
-priv const SCORES: u32 = 2
+    @red.post(path: "/event/start_heat")
+    fn start_heat(c: red.Context) -> http.Response fails { sql.Error, std.NotFound }
 
-priv const VERSION_CHECK: u32 = 0
-priv const HEATS_DATA: u32 = 1
-priv const BATCH_SCORES: u32 = 2
-priv const POST_SCORE: u32 = 3
-priv const POST_FEEDBACK: u32 = 4
-priv const SPA: u32 = 5
-priv const TEMPLATES: u32 = 6
-priv const SPA_HEAT: u32 = 7
-priv const HEATLIST: u32 = 8
-priv const SORT_SCORES: u32 = 9
-priv const SHOW_ASSIGNMENTS: u32 = 10
-priv const HEAT: u32 = 11
-priv const HEAT_SLOT: u32 = 12
-priv const UPDATE_RANK: u32 = 13
+    @red.get(path: "/event/counter_art")
+    fn counter_art() -> http.Response fails { sql.Error, std.NotFound }
+
+    @red.get(path: "/public/heats")
+    fn public_heats(c: red.Context) -> http.Response fails { sql.Error, std.NotFound }
+
+    @red.get(path: "/offline/config")
+    fn offline_config() -> http.Response fails { sql.Error, std.NotFound }
+
+    @red.get(path: "/offline/{judge}/data")
+    fn offline_data() -> http.Response fails { sql.Error, std.NotFound }
+
+    @red.post(path: "/offline/{judge}/changes")
+    fn offline_changes(c: red.Context) -> http.Response fails { sql.Error, std.NotFound }
+
+    @red.get(path: "/offline/{judge}")
+    fn offline_page(c: red.Context) -> http.Response fails { sql.Error, std.NotFound }
+
+    @red.get(path: "/scores/{judge}/version/{heat}")
+    fn version_check(c: red.Context) -> http.Response fails { sql.Error, std.NotFound }
+
+    @red.get(path: "/scores/{judge}/heats/data")
+    fn heats_data(c: red.Context) -> http.Response fails { sql.Error, std.NotFound }
+
+    @red.post(path: "/scores/{judge}/batch")
+    fn batch_scores(c: red.Context) -> http.Response fails { sql.Error, std.NotFound }
+
+    @red.post(path: "/scores/{judge}/post")
+    fn post_score(c: red.Context) -> http.Response fails { sql.Error, std.NotFound }
+
+    @red.post(path: "/scores/{judge}/post-feedback")
+    fn post_feedback(c: red.Context) -> http.Response fails { sql.Error, std.NotFound }
+
+    @red.get(path: "/scores/{judge}/heats")
+    fn spa(c: red.Context) -> http.Response fails { sql.Error, std.NotFound }
+
+    @red.get(path: "/scores/{judge}/heats/{heat}")
+    fn spa_heat(c: red.Context) -> http.Response fails { sql.Error, std.NotFound }
+
+    @red.get(path: "/templates/scoring.js")
+    fn scoring_templates() -> http.Response fails { sql.Error, std.NotFound }
+
+    @red.get(path: "/scores/{judge}/heatlist")
+    fn heatlist(c: red.Context) -> http.Response fails { sql.Error, std.NotFound }
+
+    @red.post(path: "/scores/{judge}/sort")
+    fn sort_scores(c: red.Context) -> http.Response fails { sql.Error, std.NotFound }
+
+    @red.post(path: "/people/{id}/show_assignments")
+    fn show_assignments(c: red.Context) -> http.Response fails { sql.Error, std.NotFound }
+
+    @red.get(path: "/scores/{judge}/heat/{heat}")
+    fn heat(c: red.Context) -> http.Response fails { sql.Error, std.NotFound }
+
+    @red.get(path: "/scores/{judge}/heat/{heat}/{slot}")
+    fn heat_slot(c: red.Context) -> http.Response fails { sql.Error, std.NotFound }
+
+    @red.post(path: "/scores/{judge}/update-rank")
+    fn update_rank(c: red.Context) -> http.Response fails { sql.Error, std.NotFound }
+}
+
+/// The actions behind the routes.
+pub layer Routes.Live(s: Settings): Routes needs { red.Cable, sql.Db, std.sys.Clock, std.sys.Fs } {
+    fn public_counter(c: red.Context) -> http.Response fails { sql.Error, std.NotFound } { counter(c, s)? }
+    fn event_counter(c: red.Context) -> http.Response fails { sql.Error, std.NotFound } { counter(c, s)? }
+    fn start_heat(c: red.Context) -> http.Response fails { sql.Error, std.NotFound } { start_heat(c, s)? }
+    fn counter_art() -> http.Response fails { sql.Error, std.NotFound } { art_file(s)? }
+    fn public_heats(c: red.Context) -> http.Response fails { sql.Error, std.NotFound } { heat_list(c, s)? }
+    fn offline_config() -> http.Response fails { sql.Error, std.NotFound } { offline_config(s) }
+    fn offline_data() -> http.Response fails { sql.Error, std.NotFound } { offline_data()? }
+    fn offline_changes(c: red.Context) -> http.Response fails { sql.Error, std.NotFound } { offline_upload(c, s.db)? }
+    fn offline_page(c: red.Context) -> http.Response fails { sql.Error, std.NotFound } { offline_page(c, s) }
+    fn version_check(c: red.Context) -> http.Response fails { sql.Error, std.NotFound } { version_check(c)? }
+    fn heats_data(c: red.Context) -> http.Response fails { sql.Error, std.NotFound } { heats_data(c)? }
+    fn batch_scores(c: red.Context) -> http.Response fails { sql.Error, std.NotFound } { batch_scores(c, s.db)? }
+    fn post_score(c: red.Context) -> http.Response fails { sql.Error, std.NotFound } { post_score(c, s.db)? }
+    fn post_feedback(c: red.Context) -> http.Response fails { sql.Error, std.NotFound } { post_feedback(c, s.db)? }
+    fn spa(c: red.Context) -> http.Response fails { sql.Error, std.NotFound } { spa(c, s, false)? }
+    fn spa_heat(c: red.Context) -> http.Response fails { sql.Error, std.NotFound } { spa(c, s, true)? }
+    fn scoring_templates() -> http.Response fails { sql.Error, std.NotFound } { scoring_templates()? }
+    fn heatlist(c: red.Context) -> http.Response fails { sql.Error, std.NotFound } { heatlist(c, s)? }
+    fn sort_scores(c: red.Context) -> http.Response fails { sql.Error, std.NotFound } { sort_scores(c, s)? }
+    fn show_assignments(c: red.Context) -> http.Response fails { sql.Error, std.NotFound } { show_assignments(c, s)? }
+    fn heat(c: red.Context) -> http.Response fails { sql.Error, std.NotFound } { heat_page(c, s, false)? }
+    fn heat_slot(c: red.Context) -> http.Response fails { sql.Error, std.NotFound } { heat_page(c, s, true)? }
+    fn update_rank(c: red.Context) -> http.Response fails { sql.Error, std.NotFound } { update_rank(c, s)? }
+}
 
 pub layer Showcase(s: Settings): red.Site needs { red.Cable, sql.Db, std.sys.Clock, std.sys.Fs } {
-    fn draw(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        red.route(mut b, .Get, "/public/counter", EVENT, PUBLIC_COUNTER)?
-        red.route(mut b, .Get, "/event/counter", EVENT, COUNTER)?
-        red.route(mut b, .Post, "/event/start_heat", EVENT, START_HEAT)?
-        red.route(mut b, .Get, "/event/counter_art", EVENT, COUNTER_ART)?
-        red.route(mut b, .Get, "/public/heats", EVENT, PUBLIC_HEATS)?
-        red.route(mut b, .Get, "/offline/config", EVENT, OFFLINE_CONFIG)?
-        red.route(mut b, .Get, "/offline/{judge}/data", EVENT, OFFLINE_DATA)?
-        red.route(mut b, .Post, "/offline/{judge}/changes", EVENT, OFFLINE_CHANGES)?
-        red.route(mut b, .Get, "/offline/{judge}", EVENT, OFFLINE_PAGE)?
-        red.route(mut b, .Get, "/scores/{judge}/version/{heat}", SCORES, VERSION_CHECK)?
-        red.route(mut b, .Get, "/scores/{judge}/heats/data", SCORES, HEATS_DATA)?
-        red.route(mut b, .Post, "/scores/{judge}/batch", SCORES, BATCH_SCORES)?
-        red.route(mut b, .Post, "/scores/{judge}/post", SCORES, POST_SCORE)?
-        red.route(mut b, .Post, "/scores/{judge}/post-feedback", SCORES, POST_FEEDBACK)?
-        red.route(mut b, .Get, "/scores/{judge}/heats", SCORES, SPA)?
-        red.route(mut b, .Get, "/scores/{judge}/heats/{heat}", SCORES, SPA_HEAT)?
-        red.route(mut b, .Get, "/templates/scoring.js", SCORES, TEMPLATES)?
-        red.route(mut b, .Get, "/scores/{judge}/heatlist", SCORES, HEATLIST)?
-        red.route(mut b, .Post, "/scores/{judge}/sort", SCORES, SORT_SCORES)?
-        red.route(mut b, .Post, "/people/{id}/show_assignments", SCORES, SHOW_ASSIGNMENTS)?
-        red.route(mut b, .Get, "/scores/{judge}/heat/{heat}", SCORES, HEAT)?
-        red.route(mut b, .Get, "/scores/{judge}/heat/{heat}/{slot}", SCORES, HEAT_SLOT)?
-        red.route(mut b, .Post, "/scores/{judge}/update-rank", SCORES, UPDATE_RANK)?
-    }
+    fn draw(mut b: http.RouterBuilder) fails { http.RouteConflict } { Routes.draw(mut b)? }
 
     fn act(c: red.Context) -> http.Response fails { sql.Error, std.NotFound } {
-        if c.resource == SCORES {
-            return match c.action {
-                .Custom(n) if n == VERSION_CHECK => version_check(c)?,
-                .Custom(n) if n == HEATS_DATA => heats_data(c)?,
-                .Custom(n) if n == BATCH_SCORES => batch_scores(c, s.db)?,
-                .Custom(n) if n == POST_SCORE => post_score(c, s.db)?,
-                .Custom(n) if n == POST_FEEDBACK => post_feedback(c, s.db)?,
-                .Custom(n) if n == SPA => spa(c, s, false)?,
-                .Custom(n) if n == SPA_HEAT => spa(c, s, true)?,
-                .Custom(n) if n == TEMPLATES => scoring_templates()?,
-                .Custom(n) if n == HEATLIST => heatlist(c, s)?,
-                .Custom(n) if n == SORT_SCORES => sort_scores(c, s)?,
-                .Custom(n) if n == SHOW_ASSIGNMENTS => show_assignments(c, s)?,
-                .Custom(n) if n == HEAT => heat_page(c, s, false)?,
-                .Custom(n) if n == HEAT_SLOT => heat_page(c, s, true)?,
-                .Custom(n) if n == UPDATE_RANK => update_rank(c, s)?,
-                _ => fail std.NotFound {},
-            }
-        }
-        match c.action {
-            .Custom(n) if n == COUNTER || n == PUBLIC_COUNTER => counter(c, s)?,
-            .Custom(n) if n == START_HEAT => start_heat(c, s)?,
-            .Custom(n) if n == COUNTER_ART => art_file(s)?,
-            .Custom(n) if n == PUBLIC_HEATS => heat_list(c, s)?,
-            .Custom(n) if n == OFFLINE_PAGE => offline_page(c, s),
-            .Custom(n) if n == OFFLINE_CONFIG => offline_config(s),
-            .Custom(n) if n == OFFLINE_DATA => offline_data()?,
-            .Custom(n) if n == OFFLINE_CHANGES => offline_upload(c, s.db)?,
-            _ => fail std.NotFound {},
-        }
+        provide { Routes.Live(s) } { Routes.act(c)? }
     }
 
     fn error_page(title: str, text: str) -> http.SafeHtml { message_page(s, title, text) }
