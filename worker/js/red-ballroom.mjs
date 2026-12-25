@@ -1,4 +1,6 @@
-// Red Ballroom compiled to WebAssembly: open an event's database, then answer requests with it.
+// Red Ballroom compiled to WebAssembly: load the tables judging reads (the JSON the server's
+// GET /offline/{judge}/data answers), then answer requests from them. What the judge changes comes
+// back from changes(), to keep and to post to the server; apply() puts it back after a fresh load.
 // Works the same in Node, a page, or a worker.
 
 const METHODS = { GET: 0, POST: 1, PUT: 2, DELETE: 3, PATCH: 4, HEAD: 5 };
@@ -31,14 +33,23 @@ export class RedBallroom {
     } finally { this.e.blood_free(p, Math.max(len, 1)); }
   }
 
-  // `config`: NAME=value lines, as bin/showcase reads from its environment; `head`: the text of
-  // each page's <head>.
-  open(image, { config = '', head = '' } = {}) {
+  get #now() { return BigInt(Date.now()) * 1000000n; }
+
+  // `data`: the server's JSON, as bytes or text; `config`: NAME=value lines, as bin/showcase reads
+  // from its environment; `head`: the text of each page's <head>; `judge`: whose changes to track.
+  open(data, { config = '', head = '', judge = 0 } = {}) {
     if (this.handle) this.e.rb_close(this.handle);
-    this.handle = this.#with(image, (ip, il) =>
+    const bytes = typeof data === 'string' ? enc.encode(data) : data;
+    this.handle = this.#with(bytes, (dp, dl) =>
       this.#with(enc.encode(config), (cp, cl) =>
-        this.#with(enc.encode(head), (hp, hl) => this.e.rb_open(ip, il, cp, cl, hp, hl))));
+        this.#with(enc.encode(head), (hp, hl) => this.e.rb_open(dp, dl, cp, cl, hp, hl, judge, this.#now))));
     if (!this.handle) throw new Error('rb_open failed');
+    if (!this.e.rb_loaded(this.handle)) throw new Error(`rb_open: ${dec.decode(this.#answer())}`);
+  }
+
+  #answer() {
+    const len = this.e.rb_answer_len(this.handle) >>> 0;
+    return this.#read(len, (p, n) => this.e.rb_read(this.handle, p, n));
   }
 
   // Returns { status, contentType, headers, body (Uint8Array), changed }.
@@ -47,7 +58,7 @@ export class RedBallroom {
     const len = this.#with(enc.encode(target), (tp, tl) =>
       this.#with(enc.encode(headers), (hp, hl) =>
         this.#with(bodyBytes, (bp, bl) =>
-          this.e.rb_request(this.handle, BigInt(Date.now()) * 1000000n, METHODS[method.toUpperCase()] ?? 0,
+          this.e.rb_request(this.handle, this.#now, METHODS[method.toUpperCase()] ?? 0,
             tp, tl, hp, hl, bp, bl)))) >>> 0;
     const answer = this.#read(len, (p, n) => this.e.rb_read(this.handle, p, n));
     let at = 0;
@@ -56,20 +67,22 @@ export class RedBallroom {
     const head = dec.decode(answer.subarray(at, at + hlen));
     const out = answer.subarray(at + hlen);
     const headerPairs = head.split('\r\n').filter(Boolean).map(l => { const i = l.indexOf(':'); return [l.slice(0, i).trim(), l.slice(i + 1).trim()]; });
-    return { status, contentType, headers: headerPairs, body: out, changed: this.changed() };
+    return { status, contentType, headers: headerPairs, body: out, changed: this.e.rb_changed(this.handle) === 1 };
   }
 
   text(method, target, opts) { const r = this.request(method, target, opts); return { ...r, body: dec.decode(r.body) }; }
 
-  changed() {
-    let changed = false;
-    this.#with(new Uint8Array(4), (p) => { this.e.rb_image_len(this.handle, p, 1); changed = new Uint32Array(this.e.memory.buffer, p, 1)[0] === 1; });
-    return changed;
+  // What the judge has changed since the data was loaded, as the JSON text the server's
+  // POST /offline/{judge}/changes takes.
+  changes() {
+    const len = this.e.rb_changes(this.handle, this.#now) >>> 0;
+    if (!len) throw new Error('rb_changes failed');
+    return dec.decode(this.#read(len, (p, n) => this.e.rb_read(this.handle, p, n)));
   }
 
-  // The database's bytes, with every change made so far.
-  image() {
-    const len = this.#with(new Uint8Array(4), p => this.e.rb_image_len(this.handle, p, 1)) >>> 0;
-    return this.#read(len, (p, n) => this.e.rb_image(this.handle, p, n));
+  // Puts back changes() from before a fresh open().
+  apply(changes) {
+    const ok = this.#with(enc.encode(changes), (p, n) => this.e.rb_apply(this.handle, this.#now, p, n));
+    if (!ok) throw new Error('rb_apply failed');
   }
 }

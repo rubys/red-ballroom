@@ -11,7 +11,8 @@ priv const PUBLIC_COUNTER: u32 = 3
 priv const PUBLIC_HEATS: u32 = 4
 priv const OFFLINE_PAGE: u32 = 5
 priv const OFFLINE_CONFIG: u32 = 6
-priv const OFFLINE_DATABASE: u32 = 7
+priv const OFFLINE_DATA: u32 = 7
+priv const OFFLINE_CHANGES: u32 = 8
 
 priv const SCORES: u32 = 2
 
@@ -30,7 +31,7 @@ priv const HEAT: u32 = 11
 priv const HEAT_SLOT: u32 = 12
 priv const UPDATE_RANK: u32 = 13
 
-pub layer Showcase(s: Settings): red.Site needs { red.Cable, sql.Db, sql.sqlite.Snapshot, std.sys.Clock, std.sys.Fs } {
+pub layer Showcase(s: Settings): red.Site needs { red.Cable, sql.Db, std.sys.Clock, std.sys.Fs } {
     fn draw(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         red.route(mut b, .Get, "/public/counter", EVENT, PUBLIC_COUNTER)?
         red.route(mut b, .Get, "/event/counter", EVENT, COUNTER)?
@@ -38,7 +39,8 @@ pub layer Showcase(s: Settings): red.Site needs { red.Cable, sql.Db, sql.sqlite.
         red.route(mut b, .Get, "/event/counter_art", EVENT, COUNTER_ART)?
         red.route(mut b, .Get, "/public/heats", EVENT, PUBLIC_HEATS)?
         red.route(mut b, .Get, "/offline/config", EVENT, OFFLINE_CONFIG)?
-        red.route(mut b, .Get, "/offline/database", EVENT, OFFLINE_DATABASE)?
+        red.route(mut b, .Get, "/offline/{judge}/data", EVENT, OFFLINE_DATA)?
+        red.route(mut b, .Post, "/offline/{judge}/changes", EVENT, OFFLINE_CHANGES)?
         red.route(mut b, .Get, "/offline/{judge}", EVENT, OFFLINE_PAGE)?
         red.route(mut b, .Get, "/scores/{judge}/version/{heat}", SCORES, VERSION_CHECK)?
         red.route(mut b, .Get, "/scores/{judge}/heats/data", SCORES, HEATS_DATA)?
@@ -83,7 +85,8 @@ pub layer Showcase(s: Settings): red.Site needs { red.Cable, sql.Db, sql.sqlite.
             .Custom(n) if n == PUBLIC_HEATS => heat_list(c, s)?,
             .Custom(n) if n == OFFLINE_PAGE => offline_page(c, s),
             .Custom(n) if n == OFFLINE_CONFIG => offline_config(s),
-            .Custom(n) if n == OFFLINE_DATABASE => offline_database()?,
+            .Custom(n) if n == OFFLINE_DATA => offline_data()?,
+            .Custom(n) if n == OFFLINE_CHANGES => offline_upload(c, s.db)?,
             _ => fail std.NotFound {},
         }
     }

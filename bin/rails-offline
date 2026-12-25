@@ -1,0 +1,41 @@
+#!/usr/bin/env ruby
+# Asks showcase's Rails app, in-process, for a judge's offline data, then posts changes.
+#
+#   rails-offline SHOWCASE_DIR DATABASE COPY OUT.json JUDGE CHANGES.json
+#
+# Once Rails has checked the schema (adding any missing index), the database is copied to COPY,
+# for this app to answer the same requests from. Then GET /offline/JUDGE/data, and each body in
+# CHANGES.json (a list of { judge, body } or { judge, raw }) posted to /offline/judge/changes in turn. OUT.json holds the data's status
+# and body and each post's status and body. (No `require` before Rails boots: it would load gems
+# ahead of showcase's Gemfile.)
+
+showcase, database, copy, out, judge, changes = ARGV
+ENV['RAILS_DB_VOLUME'] = File.dirname(File.expand_path(database))
+ENV['RAILS_APP_DB'] = File.basename(database, '.sqlite3')
+ENV['RAILS_STORAGE'] ||= File.join(showcase, 'storage')
+Dir.chdir(showcase)
+require File.expand_path('config/environment', showcase)
+index = File.join(ENV['RAILS_DB_VOLUME'], 'index.sqlite3')
+FileUtils.cp(File.join(showcase, 'db/index.sqlite3'), index) unless File.exist?(index)
+ActiveRecord::Base.logger = nil
+require_relative 'schema-check'
+SchemaCheck.run(showcase)
+FileUtils.cp(database, copy)
+
+def call(method, path, body = '')
+  code, _headers, rack_body = Rails.application.routes.call(
+    'PATH_INFO' => path, 'REQUEST_METHOD' => method, 'QUERY_STRING' => '',
+    'CONTENT_TYPE' => 'application/json', 'CONTENT_LENGTH' => body.bytesize.to_s,
+    'rack.input' => StringIO.new(body), 'HTTP_ACCEPT' => 'application/json', 'HTTP_HOST' => 'showcase.test'
+  )
+  text = +''
+  rack_body.each { |part| text << part }
+  rack_body.close if rack_body.respond_to?(:close)
+  { 'status' => code, 'body' => text.force_encoding('utf-8') }
+end
+
+result = { 'data' => call('GET', "/offline/#{judge}/data") }
+result['posts'] = JSON.parse(File.read(changes)).map do |post|
+  call('POST', "/offline/#{post['judge']}/changes", post.key?('raw') ? post['raw'] : JSON.generate(post['body']))
+end
+File.write(out, JSON.generate(result))

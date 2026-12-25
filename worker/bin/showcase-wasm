@@ -1,45 +1,123 @@
 #!/usr/bin/env node
 // Serves Red Ballroom's WebAssembly build over HTTP, configured from the environment as
 // bin/showcase is (DATABASE, PORT, RAILS_APP_DB, SHOWCASE_HEAD, ...), so that the comparisons in
-// bin/ can be pointed at it with BLOOD_SHOWCASE. The database is read once; after each request
-// that changes it, its new bytes are written back to the file.
+// bin/ can be pointed at it with BLOOD_SHOWCASE.
+//
+// It works as a judge's browser does. The native server (bin/showcase, or RED_BALLROOM_NATIVE)
+// runs beside it on the same database; each judge's copy is loaded from that server's
+// GET /offline/{judge}/data and answers that judge's requests. After a request that changes
+// something, the judge's changes are posted to POST /offline/{judge}/changes, as the service
+// worker posts them on reconnecting, and every copy is loaded afresh. So the comparisons check
+// the download, the pages drawn from it, the changes, and the upload. What the service worker
+// leaves to the network (starting a heat, live updates) goes to the native server here too.
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { RedBallroom } from '../js/red-ballroom.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const env = process.env;
-const database = env.DATABASE ?? 'storage/app.sqlite3';
 const port = Number(env.PORT ?? 3000);
+const wasm = fs.readFileSync(env.RED_BALLROOM_WASM ?? path.join(here, '..', 'red-ballroom.wasm'));
+const NETWORK = [/^\/offline\//, /^\/cable/, /^\/_broadcast/, /^\/event\/start_heat/, /^\/sw\.js/, /^\/assets\//];
 
-const rb = await RedBallroom.load(fs.readFileSync(env.RED_BALLROOM_WASM ?? path.join(here, '..', 'red-ballroom.wasm')));
-const names = ['RAILS_APP_DB', 'SHOWCASE_LOGO', 'RAILS_LOCALE', 'RAILS_STORAGE', 'RAILS_RELATIVE_URL_ROOT', 'RAILS_APP_SCOPE', 'RED_BALLROOM_COMPARE'];
-const config = names.filter(n => env[n] !== undefined).map(n => `${n}=${env[n]}`);
-if (env.RAILS_APP_DB === undefined) config.push(`RAILS_APP_DB=${path.basename(database).replace('.sqlite3', '')}`);
-let head = '';
-try { head = fs.readFileSync(env.SHOWCASE_HEAD ?? 'head.html', 'utf8'); } catch {}
-rb.open(fs.readFileSync(database), { config: config.join('\n'), head });
+const freePort = () => new Promise(resolve => {
+  const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)); });
+});
 
+const nativePort = await freePort();
+const native = spawn(env.RED_BALLROOM_NATIVE ?? path.join(here, '..', '..', 'bin', 'showcase'), [],
+  { env: { ...env, PORT: String(nativePort) }, stdio: ['ignore', 'ignore', 'inherit'] });
+const origin = `http://127.0.0.1:${nativePort}`;
+for (let i = 0; ; i++) {
+  try { if ((await fetch(`${origin}/offline/config`)).ok) break; } catch {}
+  if (i > 200) { console.error('the native server did not start'); process.exit(1); }
+  await new Promise(r => setTimeout(r, 25));
+}
+const config = await (await fetch(`${origin}/offline/config`)).json();
+
+let data = null;            // the server's JSON, until something changes
+const copies = new Map();   // judge -> RedBallroom
+
+async function copyFor(judge) {
+  let rb = copies.get(judge);
+  if (rb) return rb;
+  data ??= new Uint8Array(await (await fetch(`${origin}/offline/${judge}/data`)).arrayBuffer());
+  rb = await RedBallroom.load(wasm);
+  // The comparisons' setting, which a browser never has: deal finals in order, and keep ranks only for writes.
+  const compare = env.RED_BALLROOM_COMPARE ? `\nRED_BALLROOM_COMPARE=${env.RED_BALLROOM_COMPARE}` : '';
+  rb.open(data, { config: config.config + compare, head: config.head, judge });
+  copies.set(judge, rb);
+  return rb;
+}
+
+// Whose copy answers a path: the judge it names, or 0.
+function judgeOf(pathname) {
+  const m = pathname.match(/^\/(?:scores|people)\/(\d+)(?:\/|$)/);
+  return m ? Number(m[1]) : 0;
+}
+
+async function proxy(req, body, res) {
+  const headers = { ...req.headers };
+  delete headers['content-length'];
+  const r = await fetch(`${origin}${req.url}`, { method: req.method, headers, body: ['GET', 'HEAD'].includes(req.method) ? undefined : body, redirect: 'manual' });
+  const out = {};
+  r.headers.forEach((v, k) => { if (k !== 'content-encoding' && k !== 'transfer-encoding') out[k] = v; });
+  const bytes = Buffer.from(await r.arrayBuffer());
+  out['content-length'] = bytes.length;
+  res.writeHead(r.status, out);
+  res.end(req.method === 'HEAD' ? undefined : bytes);
+}
+
+async function answer(req, body, res) {
+  const url = new URL(req.url, 'http://localhost');
+  if (NETWORK.some(re => re.test(url.pathname))) return proxy(req, body, res);
+  const judge = judgeOf(url.pathname);
+  const rb = await copyFor(judge);
+  let headers = '';
+  for (let i = 0; i < req.rawHeaders.length; i += 2) headers += `${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}\r\n`;
+  const a = rb.request(req.method, req.url, { headers, body: new Uint8Array(body) });
+  if (a.changed) {
+    const changes = rb.changes();
+    const c = JSON.parse(changes);
+    if (c.scores.length || c.cleared.length || c.settings) {
+      const r = await fetch(`${origin}/offline/${judge}/changes`, {
+        method: 'POST', body: changes,
+        headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'same-origin' },
+      });
+      if (!r.ok) console.error(`upload for judge ${judge}: ${r.status} ${await r.text()}`);
+      else {
+        const result = await r.json();
+        if (result.conflicts.length) console.error(`upload for judge ${judge}: conflicts ${JSON.stringify(result.conflicts)}`);
+      }
+      data = null;
+      copies.clear();
+    }
+  }
+  const out = { 'Content-Length': a.body.length };
+  if (a.contentType) out['Content-Type'] = a.contentType;
+  for (const [k, v] of a.headers) out[k] = v;
+  res.writeHead(a.status, out);
+  res.end(req.method === 'HEAD' ? undefined : a.body);
+}
+
+// One request at a time, as one browser's worker answers them.
+let queue = Promise.resolve();
 const server = http.createServer((req, res) => {
   const chunks = [];
   req.on('data', c => chunks.push(c));
   req.on('end', () => {
-    let headers = '';
-    for (let i = 0; i < req.rawHeaders.length; i += 2) headers += `${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}\r\n`;
-    const answer = rb.request(req.method, req.url, { headers, body: new Uint8Array(Buffer.concat(chunks)) });
-    if (answer.changed) {
-      const tmp = `${database}.wasm-tmp`;
-      fs.writeFileSync(tmp, rb.image());
-      fs.renameSync(tmp, database);
-    }
-    const out = { 'Content-Length': answer.body.length };
-    if (answer.contentType) out['Content-Type'] = answer.contentType;
-    for (const [k, v] of answer.headers) out[k] = v;
-    res.writeHead(answer.status, out);
-    res.end(req.method === 'HEAD' ? undefined : answer.body);
+    queue = queue.then(() => answer(req, Buffer.concat(chunks), res)).catch(e => {
+      console.error(e);
+      if (!res.headersSent) res.writeHead(500, { 'Content-Type': 'text/plain' });
+      res.end(String(e));
+    });
   });
 });
 server.listen(port, '127.0.0.1', () => console.error(`http://localhost:${port}`));
-for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => server.close(() => process.exit(0)));
+const stop = () => { native.kill('SIGTERM'); server.close(() => process.exit(0)); setTimeout(() => process.exit(0), 500); };
+for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, stop);
+native.on('exit', code => { if (code) { console.error(`native server exited ${code}`); process.exit(1); } });

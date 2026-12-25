@@ -1,6 +1,11 @@
 /// What a browser needs to run this app itself, from the WebAssembly build (worker/): a page that
-/// installs the service worker (`public/sw.js`), the settings and `<head>` the build is given, and
-/// a copy of the event's database. None of these is in showcase.
+/// installs the service worker (`public/sw.js`), the settings and `<head>` the build is given, the
+/// tables judging reads, as JSON, and a route that takes back what a judge changed. None of these
+/// is in showcase.
+///
+/// The changes are one format both ways: the worker keeps them (`offline_changes`), posts them,
+/// and after a cold start applies them to a fresh copy (`apply_offline_changes`), as the server
+/// does when they arrive.
 namespace showcase
 
 @derive(std.Json)
@@ -31,7 +36,7 @@ pub fn offline_page(c: red.Context, s: Settings) -> http.Response {
           if (!('serviceWorker' in navigator)) {
             status.textContent = 'This browser cannot run the app itself (no service workers).';
           } else {
-            navigator.serviceWorker.register('$base/sw.js', { type: 'module', scope: '$base/' })
+            navigator.serviceWorker.register('$base/sw.js?judge=$judge', { type: 'module', scope: '$base/' })
               .then(r => navigator.serviceWorker.ready)
               .then(() => navigator.serviceWorker.controller ? done() :
                 navigator.serviceWorker.addEventListener('controllerchange', done))
@@ -50,13 +55,608 @@ pub fn offline_config(s: Settings) -> http.Response {
     http.Response.json(200, OfflineConfig { config: std.text.join(lines, "\n"), head: s.head.clone(), base: s.base.clone() })
 }
 
-/// `GET /offline/database`: the event's database, whole, as a SQLite file.
-pub fn offline_database() -> http.Response needs { sql.sqlite.Snapshot } fails { sql.Error } {
-    let image = sql.sqlite.Snapshot.image()?
+/// The tables the judges' pages read. Nothing else leaves the server: no payments, packages,
+/// questions, answers or seating.
+priv fn offline_tables() -> Vec<str> {
+    ["active_storage_attachments", "active_storage_blobs", "ages", "cat_extensions", "categories",
+     "dances", "entries", "events", "feedbacks", "formations", "heats", "judges", "levels",
+     "multi_levels", "multis", "people", "scores", "solos", "songs", "studios"]
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct Ddl { kind: str, tbl: str, ddl: str }
+
+@derive(sql.Row, Eq, Show)
+priv struct Sequence { name: str, seq: i64 }
+
+/// Columns of those tables that stay on the server all the same: contact details, prices,
+/// packages, invoices and seating. The judges' pages read none of them.
+pub fn withheld(column: str) -> bool {
+    column == "email" || column == "payment_due" || column == "table_id" ||
+        column.contains("cost") || column.contains("package") || column.contains("invoice")
+}
+
+priv fn wanted(tables: Vec<str>, name: str) -> bool {
+    for t in tables { if t == name { return true } }
+    false
+}
+
+priv fn to_hex(b: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    for x in b {
+        out.push_str(digits[(x >> 4u8).to_u64()..(x >> 4u8).to_u64() + 1u64])
+        out.push_str(digits[(x & 15u8).to_u64()..(x & 15u8).to_u64() + 1u64])
+    }
+    std.bytes.to_str(out.into_vec().view_of()) ?? ""
+}
+
+priv fn hex_digit(c: u8) -> u8 {
+    if c >= 48u8 && c <= 57u8 { c - 48u8 } else if c >= 97u8 && c <= 102u8 { c - 87u8 } else { 0u8 }
+}
+
+priv fn from_hex(t: str) -> Vec<u8> {
+    let b = std.bytes.of_str(t)
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i + 1u64 < b.len() {
+        out.push(hex_digit(b[i]) * 16u8 + hex_digit(b[i + 1u64]))
+        i = i + 2u64
+    }
+    out
+}
+
+/// A column's value as JSON: numbers keep the text SQLite gave them, a blob is `{"hex": ...}`.
+priv fn write_val(mut w: std.json.Writer, v: sql.Val) {
+    match v {
+        .Null => w.null(),
+        .Bool(b) => w.i64(if b { 1 } else { 0 }),
+        .Int(n) => w.i64(n),
+        .Real(f) => w.f64(f),
+        .Text(t) => w.str(t),
+        .Bytes(b) => {
+            w.begin_object()
+            w.key("hex")
+            w.str(to_hex(b.view_of()))
+            w.end_object()
+        },
+        _ => w.null(),
+    }
+}
+
+/// `GET /offline/{judge}/data`: the schema and rows of the tables judging reads, ids included, in
+/// the order SQLite keeps them, and the tables' `sqlite_sequence` counters, so a copy loaded from
+/// this numbers new rows as the server would.
+pub fn offline_data() -> http.Response needs { sql.Db } fails { sql.Error } {
+    let tables = offline_tables()
+    let ddl = sql.query_as<Ddl>(
+        "SELECT type AS kind, tbl_name AS tbl, sql AS ddl FROM sqlite_master WHERE sql IS NOT NULL AND type IN ('table', 'index') ORDER BY CASE type WHEN 'table' THEN 0 ELSE 1 END, rowid", [])?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("tables")
+    w.begin_array()
+    for d in ddl {
+        if d.kind != "table" || !wanted(tables, d.tbl) { continue }
+        w.begin_object()
+        w.key("name")
+        w.str(d.tbl)
+        w.key("schema")
+        w.str(d.ddl)
+        let rows = match sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Query, "SELECT * FROM \"${d.tbl}\" ORDER BY rowid", [], 0u64)? {
+            .Rows { rows } => move rows,
+            .Exec { .. } => fail sql.Error.Internal,
+        }
+        let keep: Vec<bool> = []
+        for c in rows.columns { keep.push(!withheld(c)) }
+        w.key("columns")
+        w.begin_array()
+        for i in 0u64..rows.columns.len() { if keep[i] { w.str(rows.columns[i]) } }
+        w.end_array()
+        w.key("rows")
+        w.begin_array()
+        for r in rows.items {
+            w.begin_array()
+            for i in 0u64..r.vals.len() { if keep[i] { write_val(mut w, r.vals[i].clone()) } }
+            w.end_array()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.key("indexes")
+    w.begin_array()
+    for d in ddl {
+        if d.kind == "index" && wanted(tables, d.tbl) { w.str(d.ddl) }
+    }
+    w.end_array()
+    w.key("sequence")
+    w.begin_array()
+    let has_sequence = sql.query_as<Ddl>("SELECT type AS kind, name AS tbl, '' AS ddl FROM sqlite_master WHERE name = 'sqlite_sequence'", [])?.len() > 0u64
+    if has_sequence {
+        for q in sql.query_as<Sequence>("SELECT name, seq FROM sqlite_sequence ORDER BY name", [])? {
+            if !wanted(tables, q.name) { continue }
+            w.begin_array()
+            w.str(q.name)
+            w.i64(q.seq)
+            w.end_array()
+        }
+    }
+    w.end_array()
+    w.end_object()
     http.Response {
         status: 200,
-        content_type: "application/vnd.sqlite3",
+        content_type: "application/json",
         headers: "Cache-Control: no-store\r\n",
-        body: .Bytes(image),
+        body: .Bytes(w.finish_bytes().into_vec()),
+    }
+}
+
+/// A JSON value as a column's value: the reverse of `write_val`.
+priv fn json_val(v: std.json.Value) -> sql.Val {
+    match v {
+        .Null => sql.null(),
+        .Bool { value } => sql.int(if value { 1 } else { 0 }),
+        .Number { value } => {
+            let t = value.text
+            if t.contains(".") || t.contains("e") || t.contains("E") {
+                sql.Val.Real(std.num.parse_f64(t) ?? 0.0)
+            } else {
+                sql.int(std.num.parse_i64(t) ?? 0)
+            }
+        },
+        .Str { value } => sql.text(value),
+        _ => match field(v, "hex") {
+            .Some(h) => sql.Val.Bytes(from_hex(h.as_str() ?? "")),
+            .None => sql.null(),
+        },
+    }
+}
+
+priv fn field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let x = v.get(key) ?? return .None
+    .Some(x)
+}
+
+priv fn element(v: std.json.Value, i: u64) -> Option<std.json.Value> {
+    let x = v.at(i) ?? return .None
+    .Some(x)
+}
+
+priv fn items(v: Option<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let .Some(a) = v else { return out }
+    for i in 0u64..a.len() {
+        match element(a, i) { .Some(x) => out.push(x), .None => () }
+    }
+    out
+}
+
+/// Loads what `offline_data` wrote into an empty database: the tables, their rows, their indexes
+/// and counters. Then keeps the judge's scores and settings as they came (`offline_base_scores`,
+/// `offline_base_judge`), so `offline_changes` can tell what the judge has changed since.
+/// `step` says what it was doing, for a failure's message.
+pub fn load_offline_data(data: std.json.Value, judge: i64, mut step: str) needs { sql.Db } fails { sql.Error } {
+    // Rows arrive table by table, and some name rows in tables that aren't sent (packages,
+    // seating), so this connection doesn't check foreign keys while loading.
+    step = "PRAGMA foreign_keys = OFF"
+    sql.exec_script("PRAGMA foreign_keys = OFF")?
+    sql.tx(|mut tx: sql.Tx| -> () {
+        let id = tx.id()
+        let stmt = 1000u64
+        for t in items(field(data, "tables")) {
+            let name = json_str(t, "name") ?? continue
+            let schema = json_str(t, "schema") ?? continue
+            step = schema.clone()
+            let _ = sql.Db.run(sql.TxScope.In(id), sql.BatchKind.Exec, schema, [], 0u64)?
+            let columns = items(field(t, "columns"))
+            let names: Vec<str> = []
+            let holes: Vec<str> = []
+            for c in columns {
+                names.push("\"${c.as_str() ?? ""}\"")
+                holes.push("?")
+            }
+            let insert = "INSERT INTO \"$name\" (${std.text.join(names, ", ")}) VALUES (${std.text.join(holes, ", ")})"
+            stmt = stmt + 1u64
+            step = insert.clone()
+            for row in items(field(t, "rows")) {
+                let vals: Vec<sql.Val> = []
+                for i in 0u64..row.len() { vals.push(json_val(element(row, i) ?? std.json.Value.Null)) }
+                let _ = sql.Db.run(sql.TxScope.In(id), sql.BatchKind.Exec, insert, vals.view_of(), stmt)?
+            }
+        }
+        for x in items(field(data, "indexes")) {
+            step = x.as_str() ?? ""
+            let _ = sql.Db.run(sql.TxScope.In(id), sql.BatchKind.Exec, x.as_str() ?? "", [], 0u64)?
+        }
+        step = "sqlite_sequence"
+        for q in items(field(data, "sequence")) {
+            let name = (element(q, 0u64) ?? continue).as_str() ?? continue
+            let seq = (element(q, 1u64) ?? continue).as_i64() ?? continue
+            let _ = sql.Db.run(sql.TxScope.In(id), sql.BatchKind.Exec,
+                "UPDATE sqlite_sequence SET seq = ? WHERE name = ?", [sql.int(seq), sql.text(name)], 0u64)?
+            let _ = sql.Db.run(sql.TxScope.In(id), sql.BatchKind.Exec,
+                "INSERT INTO sqlite_sequence (name, seq) SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = ?)",
+                [sql.text(name), sql.int(seq), sql.text(name)], 0u64)?
+        }
+        step = "offline_base_scores"
+        let _ = sql.Db.run(sql.TxScope.In(id), sql.BatchKind.Exec,
+            "CREATE TABLE offline_base_scores (id integer PRIMARY KEY, updated_at varchar, heat_id integer, slot integer, person_id integer, value varchar, good varchar, bad varchar, comments varchar)",
+            [], 0u64)?
+        let _ = sql.Db.run(sql.TxScope.In(id), sql.BatchKind.Exec,
+            "INSERT INTO offline_base_scores SELECT id, updated_at, heat_id, slot, person_id, value, good, bad, comments FROM scores WHERE judge_id = ?",
+            [sql.int(judge)], 0u64)?
+        step = "offline_base_judge"
+        let _ = sql.Db.run(sql.TxScope.In(id), sql.BatchKind.Exec,
+            "CREATE TABLE offline_base_judge (id integer PRIMARY KEY, sort varchar, show_assignments varchar)", [], 0u64)?
+        let _ = sql.Db.run(sql.TxScope.In(id), sql.BatchKind.Exec,
+            "INSERT INTO offline_base_judge SELECT id, sort, show_assignments FROM judges WHERE person_id = ? ORDER BY id LIMIT 1",
+            [sql.int(judge)], 0u64)?
+    })?
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct Changed {
+    id: i64,
+    known: i64,
+    base_updated_at: Option<str>,
+    heat_id: Option<i64>,
+    slot: Option<i64>,
+    person_id: Option<i64>,
+    value: Option<str>,
+    good: Option<str>,
+    bad: Option<str>,
+    comments: Option<str>,
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct Cleared { id: i64, updated_at: str }
+
+@derive(sql.Row, Eq, Show)
+priv struct JudgeRow { id: i64, sort: Option<str>, show_assignments: str }
+
+priv fn put_str(mut w: std.json.Writer, v: Option<str>) {
+    match v { .Some(t) => w.str(t), .None => w.null() }
+}
+
+priv fn put_int(mut w: std.json.Writer, v: Option<i64>) {
+    match v { .Some(n) => w.i64(n), .None => w.null() }
+}
+
+/// What the judge has changed since the copy was loaded, as JSON: each score of theirs that is new
+/// or differs, as its final values (`id` null for a new one, which carries the id it has here as
+/// `local_id`), each one they cleared, and their settings if those changed. Each change carries the
+/// `updated_at` it started from.
+pub fn offline_changes(judge: i64) -> str needs { sql.Db } fails { sql.Error } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("judge")
+    w.i64(judge)
+    w.key("scores")
+    w.begin_array()
+    let changed = sql.query_as<Changed>(
+        "SELECT s.id, b.id IS NOT NULL AS known, b.updated_at AS base_updated_at, s.heat_id, s.slot, s.person_id, s.value, s.good, s.bad, s.comments FROM scores s LEFT JOIN offline_base_scores b ON b.id = s.id WHERE s.judge_id = ? AND (b.id IS NULL OR s.heat_id IS NOT b.heat_id OR s.slot IS NOT b.slot OR s.person_id IS NOT b.person_id OR s.value IS NOT b.value OR s.good IS NOT b.good OR s.bad IS NOT b.bad OR s.comments IS NOT b.comments) ORDER BY s.id",
+        [sql.int(judge)])?
+    for c in changed {
+        w.begin_object()
+        w.key("id")
+        if c.known != 0 { w.i64(c.id) } else { w.null() }
+        w.key("local_id")
+        w.i64(c.id)
+        w.key("base_updated_at")
+        put_str(mut w, c.base_updated_at)
+        w.key("heat_id")
+        put_int(mut w, c.heat_id)
+        w.key("slot")
+        put_int(mut w, c.slot)
+        w.key("person_id")
+        put_int(mut w, c.person_id)
+        w.key("value")
+        put_str(mut w, c.value)
+        w.key("good")
+        put_str(mut w, c.good)
+        w.key("bad")
+        put_str(mut w, c.bad)
+        w.key("comments")
+        put_str(mut w, c.comments)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("cleared")
+    w.begin_array()
+    let cleared = sql.query_as<Cleared>(
+        "SELECT b.id, b.updated_at FROM offline_base_scores b LEFT JOIN scores s ON s.id = b.id AND s.judge_id = ? WHERE s.id IS NULL ORDER BY b.id",
+        [sql.int(judge)])?
+    for c in cleared {
+        w.begin_object()
+        w.key("id")
+        w.i64(c.id)
+        w.key("base_updated_at")
+        w.str(c.updated_at)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("settings")
+    let now = sql.query_opt<JudgeRow>("SELECT id, sort, show_assignments FROM judges WHERE person_id = ? ORDER BY id LIMIT 1", [sql.int(judge)])?
+    let was = sql.query_opt<JudgeRow>("SELECT id, sort, show_assignments FROM offline_base_judge", [])?
+    let differs = match (now, was) {
+        (.Some(j), .Some(b)) => b.sort != j.sort || b.show_assignments != j.show_assignments,
+        (.Some(_), .None) => true,
+        _ => false,
+    }
+    match now {
+        .Some(j) if differs => {
+            w.begin_object()
+            w.key("sort")
+            put_str(mut w, j.sort)
+            w.key("show_assignments")
+            w.str(j.show_assignments)
+            w.end_object()
+        },
+        _ => w.null(),
+    }
+    w.end_object()
+    w.finish()
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct Held {
+    id: i64,
+    judge_id: i64,
+    updated_at: str,
+    heat_id: Option<i64>,
+    slot: Option<i64>,
+    person_id: Option<i64>,
+    value: Option<str>,
+    good: Option<str>,
+    bad: Option<str>,
+    comments: Option<str>,
+}
+
+priv fn json_int(v: std.json.Value, key: str) -> Option<i64> {
+    let x = v.get(key) ?? return .None
+    x.as_i64()
+}
+
+priv fn json_str(v: std.json.Value, key: str) -> Option<str> {
+    let x = v.get(key) ?? return .None
+    x.as_str()
+}
+
+/// `s` with its `?`s bound to `params`, to run inside a transaction: a query outside it would wait
+/// for the writer the transaction holds.
+priv fn tq(s: str, params: [sql.Val]) -> sql.Query {
+    let parts = std.text.split(s, "?")
+    let b: sql.QueryBuilder = sql.begin(params.len(), s.len())
+    for i in 0u64..parts.len() {
+        b.lit(parts[i])
+        if i < params.len() { b.push_val(params[i].clone()) }
+    }
+    b.finish()
+}
+
+priv fn int_val(v: Option<i64>) -> sql.Val { match v { .Some(n) => sql.int(n), .None => sql.null() } }
+priv fn str_val(v: Option<str>) -> sql.Val { match v { .Some(t) => sql.text(t), .None => sql.null() } }
+
+/// Why `body` isn't changes as `offline_changes` writes them, or "" if it is. Every score names
+/// all of heat_id, slot, person_id, value, good, bad and comments, each an integer or a string as
+/// its column is, or null; a category score (heat_id below 0) names its student. The same checks
+/// as showcase's, word for word, made before anything is written.
+pub fn offline_changes_problem(body: std.json.Value) -> str {
+    if !body.is_object() { return "the body isn't a JSON object" }
+    let scores = field(body, "scores")
+    if scores is .Some(v) && !v.is_null() && !v.is_array() { return "scores isn't a list" }
+    let i = 0u64
+    for c in items(scores) {
+        let at = "scores[$i]"
+        i = i + 1
+        if !c.is_object() { return "$at isn't an object" }
+        for (key, kind) in [("id", 0i64), ("local_id", 0i64), ("base_updated_at", 1i64)] {
+            let problem = kind_problem(field(c, key), kind, false, "$at.$key")
+            if problem != "" { return problem }
+        }
+        for (key, kind) in [("heat_id", 0i64), ("slot", 0i64), ("person_id", 0i64), ("value", 1i64), ("good", 1i64), ("bad", 1i64), ("comments", 1i64)] {
+            let problem = kind_problem(field(c, key), kind, true, "$at.$key")
+            if problem != "" { return problem }
+        }
+        let heat = json_int(c, "heat_id") ?? 0
+        if heat < 0 && json_int(c, "person_id") is .None { return "$at.person_id is needed for a category score" }
+    }
+    let cleared = field(body, "cleared")
+    if cleared is .Some(v) && !v.is_null() && !v.is_array() { return "cleared isn't a list" }
+    let k = 0u64
+    for c in items(cleared) {
+        let at = "cleared[$k]"
+        k = k + 1
+        if !c.is_object() { return "$at isn't an object" }
+        if json_int(c, "id") is .None { return "$at.id isn't an integer" }
+        let problem = kind_problem(field(c, "base_updated_at"), 1, false, "$at.base_updated_at")
+        if problem != "" { return problem }
+    }
+    match field(body, "settings") {
+        .None => (),
+        .Some(st) => {
+            if st.is_null() { return "" }
+            if !st.is_object() { return "settings isn't an object" }
+            for key in ["sort", "show_assignments"] {
+                let problem = kind_problem(field(st, key), 1, true, "settings.$key")
+                if problem != "" { return problem }
+            }
+        },
+    }
+    ""
+}
+
+/// Why `v`, the value at `at`, isn't an integer (`kind` 0) or a string (1) or null, or "".
+priv fn kind_problem(v: Option<std.json.Value>, kind: i64, required: bool, at: str) -> str {
+    let .Some(x) = v else { return if required { "$at is missing" } else { "" } }
+    if x.is_null() { return "" }
+    if kind == 0 && x.as_i64() is .None { return "$at isn't an integer or null" }
+    if kind == 1 && !x.is_str() { return "$at isn't a string or null" }
+    ""
+}
+
+/// What `apply_offline_changes` did: how many scores changed, the conflicts as JSON, and whether
+/// any score saved or deleted had a value, as showcase tells its live-scores pages only then.
+pub struct Applied { count: i64, conflicts: str, notify: bool }
+
+priv fn has_value(value: Option<str>, good: Option<str>, bad: Option<str>, comments: Option<str>) -> bool {
+    value.is_some() || good.is_some() || bad.is_some() || comments.is_some()
+}
+
+/// Applies changes `offline_changes` wrote, for `judge`, at `now`: a known score by its id, a new
+/// one by judge, heat, slot and student (the first such, as Rails finds it), a cleared one deleted.
+/// Values are set, never toggled, so applying the same changes twice is harmless; scores not named
+/// are left alone. Returns how many scores changed and, as JSON, the ones someone else had changed
+/// since the judge's copy was made: a score changed to something other than the judge's values, a
+/// cleared one changed at all, or one deleted. `changes` is taken as `offline_changes_problem`
+/// found it.
+pub fn apply_offline_changes(judge: i64, changes: std.json.Value, now: str) -> Applied needs { sql.Db } fails { sql.Error } {
+    let conflicts = std.json.Writer.new()
+    conflicts.begin_array()
+    let count = 0i64
+    let notify = false
+    let fields = "SELECT id, judge_id, updated_at, heat_id, slot, person_id, value, good, bad, comments FROM scores"
+    sql.tx(|mut tx: sql.Tx| -> () {
+        let id = tx.id()
+        for c in items(field(changes, "scores")) {
+            let base = json_str(c, "base_updated_at")
+            let heat = json_int(c, "heat_id")
+            let slot = json_int(c, "slot")
+            let person = json_int(c, "person_id")
+            let value = json_str(c, "value")
+            let good = json_str(c, "good")
+            let bad = json_str(c, "bad")
+            let comments = json_str(c, "comments")
+            let stale = false
+            let held: Option<Held> = match json_int(c, "id") {
+                .Some(sid) => {
+                    let found = tx.query_opt<Held>(tq("$fields WHERE id = ? AND judge_id = ?", [sql.int(sid), sql.int(judge)]))?
+                    match found {
+                        .Some(h) => {
+                            stale = base.is_some() && base != .Some(h.updated_at.clone())
+                            .Some(h)
+                        },
+                        .None => {
+                            conflicts.begin_object()
+                            conflicts.key("id")
+                            conflicts.i64(sid)
+                            conflicts.key("reason")
+                            conflicts.str("deleted")
+                            conflicts.end_object()
+                            .None
+                        },
+                    }
+                },
+                .None => .None,
+            }
+            let target: Option<Held> = match held {
+                .Some(h) => .Some(h),
+                .None => tx.query_opt<Held>(tq("$fields WHERE judge_id = ? AND heat_id IS ? AND slot IS ? AND person_id IS ? ORDER BY id LIMIT 1",
+                    [sql.int(judge), int_val(heat), int_val(slot), int_val(person)]))?,
+            }
+            match target {
+                .Some(h) => {
+                    if h.heat_id != heat || h.slot != slot || h.person_id != person || h.value != value || h.good != good || h.bad != bad || h.comments != comments {
+                        // Someone else changed it since the judge's copy, to something else.
+                        if stale {
+                            conflicts.begin_object()
+                            conflicts.key("id")
+                            conflicts.i64(h.id)
+                            conflicts.key("reason")
+                            conflicts.str("changed")
+                            conflicts.end_object()
+                        }
+                        let _ = sql.Db.run(sql.TxScope.In(id), sql.BatchKind.Exec,
+                            "UPDATE scores SET heat_id = ?, slot = ?, person_id = ?, value = ?, good = ?, bad = ?, comments = ?, updated_at = ? WHERE id = ?",
+                            [int_val(heat), int_val(slot), int_val(person), str_val(value), str_val(good), str_val(bad), str_val(comments), sql.text(now), sql.int(h.id)], 0u64)?
+                        count = count + 1
+                        if has_value(value, good, bad, comments) { notify = true }
+                    }
+                },
+                .None => {
+                    // Keep the id the score has in the judge's copy if nothing here has had it yet,
+                    // as when nobody else added scores meanwhile.
+                    let seq = tx.scalar_opt<i64>(tq("SELECT seq FROM sqlite_sequence WHERE name = 'scores'", []))? ?? 0
+                    let local = json_int(c, "local_id")
+                    let keep: Option<i64> = match local { .Some(n) if n > seq => .Some(n), _ => .None }
+                    let _ = sql.Db.run(sql.TxScope.In(id), sql.BatchKind.Exec,
+                        "INSERT INTO scores (id, judge_id, heat_id, slot, person_id, value, good, bad, comments, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        [int_val(keep), sql.int(judge), int_val(heat), int_val(slot), int_val(person), str_val(value), str_val(good), str_val(bad), str_val(comments), sql.text(now), sql.text(now)], 0u64)?
+                    count = count + 1
+                    if has_value(value, good, bad, comments) { notify = true }
+                },
+            }
+        }
+        for c in items(field(changes, "cleared")) {
+            let sid = json_int(c, "id") ?? continue
+            let found = tx.query_opt<Held>(tq("$fields WHERE id = ? AND judge_id = ?", [sql.int(sid), sql.int(judge)]))?
+            let .Some(h) = found else { continue }
+            let base = json_str(c, "base_updated_at")
+            if base.is_some() && base != .Some(h.updated_at.clone()) {
+                conflicts.begin_object()
+                conflicts.key("id")
+                conflicts.i64(sid)
+                conflicts.key("reason")
+                conflicts.str("changed")
+                conflicts.end_object()
+            }
+            let _ = sql.Db.run(sql.TxScope.In(id), sql.BatchKind.Exec, "DELETE FROM scores WHERE id = ?", [sql.int(sid)], 0u64)?
+            count = count + 1
+            if has_value(h.value, h.good, h.bad, h.comments) { notify = true }
+        }
+        match field(changes, "settings") {
+            .Some(st) if st.is_object() => {
+                let sort = json_str(st, "sort")
+                let show = json_str(st, "show_assignments") ?? "first"
+                let row = tx.query_opt<JudgeRow>(tq("SELECT id, sort, show_assignments FROM judges WHERE person_id = ? ORDER BY id LIMIT 1", [sql.int(judge)]))?
+                match row {
+                    .Some(j) => if j.sort != sort || j.show_assignments != show {
+                        let _ = sql.Db.run(sql.TxScope.In(id), sql.BatchKind.Exec,
+                            "UPDATE judges SET sort = ?, show_assignments = ?, updated_at = ? WHERE id = ?",
+                            [str_val(sort), sql.text(show), sql.text(now), sql.int(j.id)], 0u64)?
+                    },
+                    .None => {
+                        let _ = sql.Db.run(sql.TxScope.In(id), sql.BatchKind.Exec,
+                            "INSERT INTO judges (person_id, sort, show_assignments, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                            [sql.int(judge), str_val(sort), sql.text(show), sql.text(now), sql.text(now)], 0u64)?
+                    },
+                }
+            },
+            _ => (),
+        }
+    })?
+    conflicts.end_array()
+    Applied { count, conflicts: conflicts.finish(), notify }
+}
+
+/// `POST /offline/{judge}/changes`: what a judge changed in their own browser, as
+/// `offline_changes` wrote it. Answers how many scores changed and which had been changed by
+/// someone else meanwhile (the judge's value is kept). Changes for no judge, or not as
+/// `offline_changes` writes them, are refused whole with 422 and the reason.
+pub fn offline_upload(c: red.Context, db: str) -> http.Response needs { red.Cable, sql.Db, std.sys.Clock } fails { sql.Error } {
+    let judge = std.num.parse_i64(c.segment(0)) ?? 0
+    let person: Option<i64> = if judge > 0 { sql.scalar_opt<i64>("SELECT id FROM people WHERE id = ?", [sql.int(judge)])? } else { .None }
+    let body: std.json.Value = std.json.decode<std.json.Value>(c.body()) ?? std.json.Value.Null
+    let problem = if person is .None { "there's no judge $judge" } else { offline_changes_problem(body) }
+    if problem != "" {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("error")
+        w.str(problem)
+        w.end_object()
+        return http.Response { status: 422, content_type: "application/json", headers: "Cache-Control: no-store\r\n", body: .Bytes(w.finish_bytes().into_vec()) }
+    }
+    let now = red.db_now()
+    let done = apply_offline_changes(judge, body, now)?
+    if done.notify { broadcast_update(db, now) }
+    let count = done.count
+    let conflicts = done.conflicts
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"changed\":$count,\"conflicts\":$conflicts}")
+    http.Response {
+        status: 200,
+        content_type: "application/json",
+        headers: "Cache-Control: no-store\r\n",
+        body: .Bytes(out.into_vec()),
     }
 }

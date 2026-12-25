@@ -150,7 +150,9 @@ sent twice. This branch keeps the app and the worker and changes what moves betw
 
 - **Down: the tables judging needs, as JSON.** `GET /offline/{judge}/data` returns the schema and
   the rows of those tables, ids included, and nothing else: no payments, packages, questions or
-  answers. The worker opens an empty `sql.sqlite.Memory` database, runs the schema, and inserts the
+  answers. Within those tables, contact details, prices, packages, invoices and seating stay on
+  the server too (any column named `email`, `payment_due` or `table_id`, or with `cost`,
+  `package` or `invoice` in its name); the judges' pages read none of them. The worker opens an empty `sql.sqlite.Memory` database, runs the schema, and inserts the
   rows. Nothing in it needs more than the Blood release.
 - **Local state: the server's JSON plus the judge's changes.** IndexedDB keeps the JSON as it came
   and, after any request that changed something, the judge's changes: every score of theirs that
@@ -163,8 +165,14 @@ sent twice. This branch keeps the app and the worker and changes what moves betw
   databases have duplicates). Values are set, not toggled, so posting the same changes twice is
   harmless. Scores the judge didn't touch are left alone, so staff corrections and judge
   assignments made on the server survive. Each change carries the `updated_at` the judge started
-  from, and the server reports the scores someone else changed in the meantime. Then the worker
-  downloads fresh JSON and applies whatever the judge changed while that was happening.
+  from, and the server reports the scores someone else changed in the meantime to something other
+  than the judge's values. Then the worker downloads fresh JSON and applies whatever the judge
+  changed while that was happening.
+- **Uploads are checked whole before anything is written.** The judge must be a person; every
+  score names all of its seven values, each an integer or a string as its column is, or null; a
+  category score names its student. Otherwise the answer is 422 with the reason, and nothing
+  changes. The live-scores pages hear about an upload only if a score saved or deleted had a
+  value, as Rails' callbacks do.
 - **One format, both ways.** The changes the worker keeps are the changes it posts, and the same
   Blood function applies them: in the worker after a cold start, on the server after an upload.
 - **The judge's own settings ride along.** The heat list's sort order and assignment display are
@@ -179,6 +187,11 @@ The pieces:
 - `src/offline.blood`: `GET /offline/{judge}` installs the worker and opens the heat list;
   `GET /offline/config`, `GET /offline/{judge}/data` and `POST /offline/{judge}/changes` are what
   the worker talks to.
+- Showcase has the same two routes, in `app/controllers/offline_controller.rb`, with tests.
+  `bin/compare-offline` (driving Rails through `bin/rails-offline`) compares them with this app's:
+  the download as JSON; the same changes posted twice and then with keys they don't need; 17
+  uploads that must be refused, each for a different reason; and the scores and judges tables
+  afterwards, row by row.
 
 ```sh
 worker/build                     # builds the WebAssembly and copies it, with the JS, into public/

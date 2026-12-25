@@ -1,0 +1,236 @@
+#!/usr/bin/env ruby
+# Compares the two routes of scoring without a network in Rails and in this app, for many event
+# databases: GET /offline/:judge/data, the tables a judge's browser loads, and
+# POST /offline/:judge/changes, what it sends back.
+#
+#   bin/compare-offline [--out DIR] DATABASE...
+#
+# For each database with a judge, changes are made from the judge's own scores: changed by id,
+# one whose copy is stale (a conflict), one cleared, one cleared that was changed meanwhile, new
+# ones for unscored heats (keeping their browser ids, or not when that id is taken), one new for a
+# heat already scored (found by judge, heat, slot and student), and the judge's settings. Rails
+# (bin/rails-offline) and this app each download the data and post the changes twice, then with keys
+# they don't need, then malformed in each way an upload is refused for, on copies of the same
+# database. The data is compared as JSON, the answers as JSON, and the scores and judges
+# tables row by row, with each timestamp only as changed or not.
+#
+# SHOWCASE names the showcase checkout (~/git/showcase); BLOOD_SHOWCASE this app's binary.
+require 'json'
+require 'net/http'
+require 'fileutils'
+require 'optparse'
+require 'socket'
+require 'tmpdir'
+
+here = File.expand_path('..', __dir__)
+showcase = ENV.fetch('SHOWCASE', File.expand_path('~/git/showcase'))
+binary = ENV.fetch('BLOOD_SHOWCASE', File.join(here, 'bin', 'showcase'))
+out = File.join(Dir.tmpdir, 'showcase-compare-offline')
+OptionParser.new { |o| o.on('--out DIR') { |d| out = d } }.parse!
+abort "usage: bin/compare-offline [--out DIR] DATABASE..." if ARGV.empty?
+work = File.join(out, 'work')
+FileUtils.mkdir_p(work)
+
+def sql(db, query)
+  text = IO.popen(['sqlite3', '-json', db, query], &:read)
+  text.strip.empty? ? [] : JSON.parse(text)
+end
+
+# The changes a judge's browser might send, made from the database's own scores.
+def changes_for(db)
+  rng = Random.new(File.basename(db).sum)
+  judges = sql(db, "SELECT DISTINCT judge_id AS id FROM scores WHERE judge_id > 0 ORDER BY judge_id").map { |r| r['id'] }
+  judges = sql(db, "SELECT id FROM people WHERE type = 'Judge' AND id > 0 ORDER BY id").map { |r| r['id'] } if judges.empty?
+  return nil if judges.empty?
+  judge = judges.sample(random: rng)
+  mine = sql(db, "SELECT id, updated_at, heat_id, slot, person_id, value, good, bad, comments FROM scores WHERE judge_id = #{judge} ORDER BY id")
+  heats = sql(db, "SELECT id FROM heats WHERE number >= 1 ORDER BY id").map { |r| r['id'] }
+  fresh = (heats - mine.map { |r| r['heat_id'] }).sample(3, random: rng)
+  seq = sql(db, "SELECT seq FROM sqlite_sequence WHERE name = 'scores'").first&.fetch('seq') || 0
+  as_change = ->(row, **values) {
+    { 'id' => row['id'], 'base_updated_at' => row['updated_at'] }
+      .merge(row.slice(*%w[heat_id slot person_id value good bad comments])).merge(values.transform_keys(&:to_s))
+  }
+  new_score = ->(heat, local, **values) {
+    { 'id' => nil, 'local_id' => local, 'base_updated_at' => nil, 'heat_id' => heat, 'slot' => nil, 'person_id' => nil,
+      'value' => nil, 'good' => nil, 'bad' => nil, 'comments' => nil }.merge(values.transform_keys(&:to_s))
+  }
+
+  picked = mine.sample([mine.length, 5].min, random: rng)
+  scores = []
+  cleared = []
+  picked.each_with_index do |row, i|
+    case i
+    when 0 then scores << as_change.(row, value: 'S', comments: 'Lovely frame')
+    when 1 then scores << as_change.(row, good: 'FW', bad: 'T', base_updated_at: '2000-01-01 00:00:00')
+    when 2 then cleared << { 'id' => row['id'], 'base_updated_at' => row['updated_at'] }
+    when 3 then cleared << { 'id' => row['id'], 'base_updated_at' => '2000-01-01 00:00:00' }
+    when 4 then scores << as_change.(row, id: nil, local_id: seq + 50, value: 'GH')
+    end
+  end
+  scores << new_score.(fresh[0], seq + 1, value: '1') if fresh[0]
+  scores << new_score.(fresh[1], seq + 2, value: 'G', comments: 'Nice') if fresh[1]
+  scores << new_score.(fresh[2], [seq, 1].max, value: '2') if fresh[2]
+  settings = { 'sort' => 'level', 'show_assignments' => 'only' }
+  [judge, { 'judge' => judge, 'scores' => scores, 'cleared' => cleared, 'settings' => settings }]
+end
+
+# What's posted, in turn: the changes twice, the same with keys they don't need, then uploads that
+# must be refused whole and change nothing: not JSON, for no judge, and malformed in each way.
+def posts_for(db, judge, changes)
+  missing = sql(db, 'SELECT max(id) AS id FROM people').first['id'].to_i + 1000
+  score = changes['scores'].first || { 'id' => nil, 'local_id' => nil, 'base_updated_at' => nil, 'heat_id' => 1,
+    'slot' => nil, 'person_id' => nil, 'value' => '1', 'good' => nil, 'bad' => nil, 'comments' => nil }
+  with = ->(**values) { changes.merge('scores' => [*changes['scores'], score.merge(values.transform_keys(&:to_s))]) }
+  extra = changes.merge('other' => 1, 'scores' => changes['scores'].map { |c| c.merge('note' => 'extra') })
+  ok = [changes, changes, extra].map { |body| { 'judge' => judge, 'body' => body } }
+  refused = [
+    { 'judge' => judge, 'raw' => 'not json' },
+    { 'judge' => judge, 'body' => [] },
+    { 'judge' => missing, 'body' => changes },
+    { 'judge' => 0, 'body' => changes },
+    { 'judge' => judge, 'body' => changes.merge('scores' => 'S') },
+    { 'judge' => judge, 'body' => changes.merge('scores' => [1]) },
+    { 'judge' => judge, 'body' => with.().tap { |b| b['scores'].last.delete('comments') } },
+    { 'judge' => judge, 'body' => with.(heat_id: score['heat_id'].to_s) },
+    { 'judge' => judge, 'body' => with.(value: 3) },
+    { 'judge' => judge, 'body' => with.(slot: 1.5) },
+    { 'judge' => judge, 'body' => with.(id: 2**64) },
+    { 'judge' => judge, 'body' => with.(base_updated_at: 5) },
+    { 'judge' => judge, 'body' => with.(heat_id: -1, person_id: nil) },
+    { 'judge' => judge, 'body' => changes.merge('cleared' => [{ 'id' => '7' }]) },
+    { 'judge' => judge, 'body' => changes.merge('settings' => 'level') },
+    { 'judge' => judge, 'body' => changes.merge('settings' => { 'sort' => 1, 'show_assignments' => 'only' }) },
+    { 'judge' => judge, 'body' => changes.merge('settings' => { 'sort' => 'level' }) },
+  ]
+  [ok, refused]
+end
+
+def tables(db, original)
+  before = sql(original, 'SELECT id, created_at, updated_at FROM scores').to_h { |r| [r['id'], [r['created_at'], r['updated_at']]] }
+  scores = sql(db, 'SELECT id, judge_id, heat_id, slot, value, comments, good, bad, person_id, created_at, updated_at FROM scores ORDER BY id').map do |r|
+    was = before[r['id']]
+    r.except('created_at', 'updated_at').values + [
+      was ? (r['created_at'] == was[0] ? 'created then' : 'created changed') : 'new',
+      was ? (r['updated_at'] == was[1] ? 'updated then' : 'updated now') : 'new']
+  end
+  judges = sql(db, 'SELECT id, person_id, sort, show_assignments FROM judges ORDER BY id').map(&:values)
+  [scores, judges]
+end
+
+def free_port
+  s = TCPServer.new('127.0.0.1', 0)
+  s.addr[1].tap { s.close }
+end
+
+totals = Hash.new(0)
+started = Time.now
+ARGV.each do |original|
+  name = File.basename(original, '.sqlite3')
+  next if name == 'index'
+  pristine = File.join(work, "#{name}.sqlite3")
+  FileUtils.cp(original, pristine)
+  judge, changes = changes_for(pristine)
+  unless judge
+    FileUtils.rm_f(pristine)
+    next
+  end
+  totals['databases'] += 1
+  rails_db = File.join(work, "#{name}.rails.sqlite3")
+  blood_db = File.join(work, "#{name}.blood.sqlite3")
+  FileUtils.cp(pristine, rails_db)
+  changes_file = File.join(work, "#{name}.changes.json")
+  accepted, refused = posts_for(pristine, judge, changes)
+  posts = accepted + refused
+  File.write(changes_file, JSON.generate(posts))
+
+  rails_json = File.join(work, "#{name}.rails.json")
+  ok = system(File.join(__dir__, 'rails-offline'), showcase, rails_db, blood_db, rails_json, judge.to_s, changes_file,
+    chdir: showcase, out: File::NULL, err: File.join(work, "#{name}.rails.log"))
+  unless ok && File.exist?(rails_json)
+    totals['rails failed'] += 1
+    puts "#{name}: Rails failed (#{File.join(work, "#{name}.rails.log")})"
+    next
+  end
+  rails = JSON.parse(File.read(rails_json))
+
+  port = free_port
+  dir = Dir.mktmpdir('showcase-run')
+  pid = spawn({ 'DATABASE' => blood_db, 'PORT' => port.to_s, 'RAILS_APP_DB' => name, 'SHOWCASE_HEAD' => '/nonexistent' },
+    binary, chdir: dir, out: File::NULL, err: File.join(work, "#{name}.blood.log"))
+  50.times { break if (TCPSocket.new('127.0.0.1', port).close rescue nil) || false; sleep 0.05 }
+
+  failures = []
+  begin
+    http = Net::HTTP.new('127.0.0.1', port)
+    res = http.get("/offline/#{judge}/data", 'Host' => 'showcase.test')
+    theirs = rails['data']
+    if res.code.to_i != theirs['status']
+      failures << "data: status #{res.code} vs Rails #{theirs['status']}"
+    else
+      a = JSON.parse(theirs['body'])
+      b = JSON.parse(res.body.force_encoding('utf-8'))
+      if a != b
+        if a['tables'].map { |t| t['name'] } != b['tables'].map { |t| t['name'] }
+          failures << "data: tables #{a['tables'].map { |t| t['name'] }} vs #{b['tables'].map { |t| t['name'] }}"
+        end
+        a['tables'].zip(b['tables']).each do |x, y|
+          next if x == y || y.nil?
+          %w[schema columns].each { |k| failures << "data: #{x['name']}.#{k} differs" if x[k] != y[k] }
+          x['rows'].zip(y['rows']).each_with_index do |(r, s), k|
+            next if r == s
+            failures << "data: #{x['name']} row #{k}: Rails #{r.to_json[0, 200]}\n    Blood #{s.to_json[0, 200]}"
+            break
+          end
+          failures << "data: #{x['name']}: #{x['rows'].length} rows vs #{y['rows'].length}" if x['rows'].length != y['rows'].length
+        end
+        %w[indexes sequence].each { |k| failures << "data: #{k} differ" if a[k] != b[k] }
+      end
+    end
+    totals['downloads'] += 1
+
+    posts.zip(rails['posts']).each_with_index do |(post, theirs), i|
+      totals['uploads'] += 1
+      body = post.key?('raw') ? post['raw'] : JSON.generate(post['body'])
+      res = http.post("/offline/#{post['judge']}/changes", body,
+        'Content-Type' => 'application/json', 'Sec-Fetch-Site' => 'same-origin', 'Host' => 'showcase.test')
+      expected = i < accepted.length ? 200 : 422
+      if res.code.to_i != theirs['status']
+        failures << "post #{i}: status #{res.code} vs Rails #{theirs['status']}"
+      elsif theirs['status'] != expected
+        failures << "post #{i}: both answered #{theirs['status']}, not #{expected}: #{theirs['body'][0, 200]}"
+      elsif (JSON.parse(theirs['body']) rescue theirs['body']) != (JSON.parse(res.body) rescue res.body)
+        failures << "post #{i}: Rails #{theirs['body'][0, 300]}\n    Blood #{res.body[0, 300]}"
+      end
+    end
+  rescue => e
+    failures << "#{e.class}: #{e.message}"
+  ensure
+    Process.kill('TERM', pid) rescue nil
+    Process.wait(pid) rescue nil
+    FileUtils.rm_rf(dir)
+  end
+
+  a_scores, a_judges = tables(rails_db, pristine)
+  b_scores, b_judges = tables(blood_db, pristine)
+  if a_scores != b_scores
+    (a_scores | b_scores).each_with_index do |_, k|
+      next if a_scores[k] == b_scores[k]
+      failures << "scores: Rails #{a_scores[k].inspect}\n    Blood #{b_scores[k].inspect}"
+      break
+    end
+    failures << "scores: #{a_scores.length} rows vs #{b_scores.length}" if a_scores.length != b_scores.length
+  end
+  failures << "judges: Rails #{a_judges.inspect}\n    Blood #{b_judges.inspect}" if a_judges != b_judges
+
+  if failures.empty?
+    totals['matched'] += 1
+    FileUtils.rm_f([pristine, rails_db, blood_db, changes_file, rails_json])
+  else
+    totals['mismatched'] += 1
+    puts "#{name}: #{failures.length} problem(s)"
+    failures.first(6).each { |f| puts "  #{f}" }
+  end
+end
+puts "databases: #{totals['databases']}, matched: #{totals['matched']}, mismatched: #{totals['mismatched']}, " \
+  "Rails failed: #{totals['rails failed']}, downloads: #{totals['downloads']}, uploads: #{totals['uploads']}, #{(Time.now - started).round}s"
