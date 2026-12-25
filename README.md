@@ -137,52 +137,63 @@ Not planned: admin pages, login (Navigator handles it in production), PDFs, spre
 ## In the browser, with or without a network
 
 Step 4 asks whether the same code can serve the judges online and offline. It can: the whole app
-(routes, queries and views) compiles to WebAssembly unchanged, and runs in a service worker on a
-copy of the event's database.
+(routes, queries and views) compiles to WebAssembly unchanged and runs in a service worker, so a
+judge's pages are drawn in the browser whether or not there's a network.
 
-- `worker/worker.blood` is the entry point: `rb_open` takes the database's bytes and settings,
-  `rb_request` answers a request with `http.call` (no socket), and `rb_image` hands back the bytes
-  with whatever the request changed. Each request opens the bytes with `sql.sqlite.Image`, so state
-  between requests is just a `Vec<u8>` in a `std.hot` box. The module has no imports at all.
-- `worker/js/red-ballroom.mjs` wraps those exports for Node, a page or a worker.
-- `worker/js/sw.js` is the service worker. It answers every page and every score from the
-  WebAssembly app, keeps the database in IndexedDB, queues each change, and sends the queue to the
-  server, in order, whenever it can; then it refreshes its copy from the server. Online or not,
-  the judge's pages are drawn in the browser.
-- `GET /offline/{judge}` installs the worker and opens that judge's heat list;
-  `GET /offline/config` and `GET /offline/database` give the worker its settings and a copy of the
-  database (`sql.sqlite.Snapshot`).
+The first version, on the `offline` branch, copied the event's whole database into the browser as
+bytes and queued each change for the server. It matched Rails across every comparison, but it needs
+an addition to Blood ([blood#5372](https://github.com/anomalyco/blood/issues/5372)), it gives every
+judge every table (invoices included), and replaying a queue is only safe if every request can be
+sent twice. This branch keeps the app and the worker and changes what moves between them.
+
+**The design.**
+
+- **Down: the tables judging needs, as JSON.** `GET /offline/{judge}/data` returns the schema and
+  the rows of those tables, ids included, and nothing else: no payments, packages, questions or
+  answers. The worker opens an empty `sql.sqlite.Memory` database, runs the schema, and inserts the
+  rows. Nothing in it needs more than the Blood release.
+- **Local state: the server's JSON plus the judge's changes.** IndexedDB keeps the JSON as it came
+  and, after any request that changed something, the judge's changes: every score of theirs that
+  differs from the JSON, as its final values, and every one they cleared. A cold start (the browser
+  stops an idle worker after about 30 seconds) loads the JSON and applies the changes again. There
+  is no queue and nothing to replay.
+- **Up: the changes, not the requests.** On reconnecting, the worker posts its changes to
+  `POST /offline/{judge}/changes`. A score that came from the server is named by its id; a new one
+  by judge, heat, slot and student, matching the first such score as Rails does (16 of 757
+  databases have duplicates). Values are set, not toggled, so posting the same changes twice is
+  harmless. Scores the judge didn't touch are left alone, so staff corrections and judge
+  assignments made on the server survive. Each change carries the `updated_at` the judge started
+  from, and the server reports the scores someone else changed in the meantime. Then the worker
+  downloads fresh JSON and applies whatever the judge changed while that was happening.
+- **One format, both ways.** The changes the worker keeps are the changes it posts, and the same
+  Blood function applies them: in the worker after a cold start, on the server after an upload.
+- **The judge's own settings ride along.** The heat list's sort order and assignment display are
+  columns of the judge's row, and go up the same way. Starting a heat is the emcee's, and still
+  goes to the server.
+
+The pieces:
+
+- `worker/worker.blood`: `rb_open` loads the JSON, `rb_request` answers a request with `http.call`
+  (no socket), `rb_changes` hands back the judge's changes and `rb_apply` applies them.
+- `worker/js/red-ballroom.mjs` wraps those exports; `worker/js/sw.js` is the service worker.
+- `src/offline.blood`: `GET /offline/{judge}` installs the worker and opens the heat list;
+  `GET /offline/config`, `GET /offline/{judge}/data` and `POST /offline/{judge}/changes` are what
+  the worker talks to.
 
 ```sh
-worker/build                     # builds worker/red-ballroom.wasm and copies it, with the JS, into public/
+worker/build                     # builds the WebAssembly and copies it, with the JS, into public/
 blood build --dev showcase.main -o bin/showcase
-DATABASE=~/git/showcase/db/2025-boston.sqlite3 bin/showcase   # then open /offline/<judge id>
+DATABASE=~/git/showcase/db/2025-boston-april.sqlite3 bin/showcase   # then open /offline/<judge id>
 ```
 
-`sql.sqlite.Image` and `Snapshot` aren't in Blood yet: they are on a branch, built with
-`BLOOD_PKG_OFFICIAL_REPO` pointing at a clone that has it, and proposed upstream.
+**Status.** Being built. To check it, `worker/bin/showcase-wasm` answers from the WebAssembly
+build, loaded from the native server's JSON, and posts the changes back after each request, so
+every comparison against Rails also exercises the download, the changes and the upload.
 
-**Checked.** `worker/bin/showcase-wasm` serves the WebAssembly build over HTTP, configured like
-`bin/showcase`, so every comparison runs against it with
-`BLOOD_SHOWCASE=$PWD/worker/bin/showcase-wasm`. All match Rails: pages for 704 databases
-(39,094 responses), JSON for 704 (5,112), writes for 446 (11,768 requests) and finals for 17
-(2,354 pages, 10,648 scores). In headless Chrome: the worker installs;
-with the server stopped, heat pages still draw, a mark clicked through showcase's own Stimulus
-controller is saved and survives a reload and a restart of the worker; when the server is back the
-queued marks reach its database.
-
-**Cost.** The module is 6.7 MB (1.7 MB with brotli). On the largest database with judges (2.8 MB)
-a heat page takes 27 to 38 ms and the heat list 74 ms, about what the native server takes; copying
-the database in and out on every request is a few milliseconds of that.
-
-**Not done.** No live updates in the browser, so the emcee's counter doesn't follow other devices
-while offline. The copy is the whole database, names, invoices and all; a real version would send
-a judge only what judging needs. Opening a final deals the ranks left at random and keeps them
-locally, but that isn't sent, so the server deals its own: the two can differ until the judge
-drags a couple. Changes made on the server while the worker has unsent changes are seen only once
-the queue is empty and the copy refreshed. The other approach, compiling only the views and
-feeding them JSON, would have meant keeping two data paths in step; with the whole app running,
-there is nothing to keep in step.
+**Not done.** No live updates in the browser while offline. The JSON is every judge's view of the
+event, not yet one judge's. Showcase's Rails app needs the same two routes before judges could use
+this against production. Copying the database as bytes would make a cold start faster; once
+blood#5372 lands, that is worth measuring against this.
 
 ## Run it
 
