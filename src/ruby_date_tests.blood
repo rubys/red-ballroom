@@ -1,0 +1,418 @@
+/// Written by bin/date-oracle: every event date in the databases, as Active Record casts it.
+namespace showcase
+
+test "event date 1" { assert ruby_date("") == .None }
+test "event date 2" { assert ruby_date("0002-03-21 - 2025-03-21") == .Some("0002-03-21 00:00:00") }
+test "event date 3" { assert ruby_date("0002-10-16 - 2026-10-16") == .Some("0002-10-16 00:00:00") }
+test "event date 4" { assert ruby_date("02/27/2024") == .None }
+test "event date 5" { assert ruby_date("03/09/2024") == .Some("2024-09-03 00:00:00") }
+test "event date 6" { assert ruby_date("03/10/2024") == .Some("2024-10-03 00:00:00") }
+test "event date 7" { assert ruby_date("04/05/25") == .Some("2004-05-25 00:00:00") }
+test "event date 8" { assert ruby_date("04/20/2024") == .None }
+test "event date 9" { assert ruby_date("05/18/2024") == .None }
+test "event date 10" { assert ruby_date("06/22/2024") == .None }
+test "event date 11" { assert ruby_date("06/29/24") == .None }
+test "event date 12" { assert ruby_date("07/27/2024") == .None }
+test "event date 13" { assert ruby_date("08.12.2024") == .Some("2024-12-08 00:00:00") }
+test "event date 14" { assert ruby_date("08/02/24") == .Some("2008-02-24 00:00:00") }
+test "event date 15" { assert ruby_date("09-15-2024") == .None }
+test "event date 16" { assert ruby_date("09/15/2024") == .None }
+test "event date 17" { assert ruby_date("09/29/2024") == .None }
+test "event date 18" { assert ruby_date("1/11/2025") == .Some("2025-11-01 00:00:00") }
+test "event date 19" { assert ruby_date("1/11/25") == .Some("2001-11-25 00:00:00") }
+test "event date 20" { assert ruby_date("10/15/2023") == .None }
+test "event date 21" { assert ruby_date("10/27/2024") == .None }
+test "event date 22" { assert ruby_date("10/29/23") == .None }
+test "event date 23" { assert ruby_date("11-11-23") == .Some("2011-11-23 00:00:00") }
+test "event date 24" { assert ruby_date("11/22/24") == .None }
+test "event date 25" { assert ruby_date("11th November 2023") == .Some("2023-11-11 00:00:00") }
+test "event date 26" { assert ruby_date("12/14/24") == .None }
+test "event date 27" { assert ruby_date("12/15/2024") == .None }
+test "event date 28" { assert ruby_date("12/16/23") == .None }
+// Not matched: Date._parse's time grammar reads hour 15 from '15 &'; ruby_date has no time grammar.
+// test "event date 29" { assert ruby_date("15 & 16 June 2024") == .Some("2024-06-16 15:00:00") }
+test "event date 30" { assert ruby_date("17 November 2024") == .Some("2024-11-17 00:00:00") }
+test "event date 31" { assert ruby_date("2/2/24") == .Some("2002-02-24 00:00:00") }
+test "event date 32" { assert ruby_date("2/21/25") == .None }
+test "event date 33" { assert ruby_date("2025") == .None }
+test "event date 34" { assert ruby_date("2025-01-12") == .Some("2025-01-12 00:00:00") }
+test "event date 35" { assert ruby_date("2025-01-18") == .Some("2025-01-18 00:00:00") }
+test "event date 36" { assert ruby_date("2025-02-08") == .Some("2025-02-08 00:00:00") }
+test "event date 37" { assert ruby_date("2025-02-13") == .Some("2025-02-13 00:00:00") }
+test "event date 38" { assert ruby_date("2025-02-16") == .Some("2025-02-16 00:00:00") }
+test "event date 39" { assert ruby_date("2025-03-01") == .Some("2025-03-01 00:00:00") }
+test "event date 40" { assert ruby_date("2025-03-07") == .Some("2025-03-07 00:00:00") }
+test "event date 41" { assert ruby_date("2025-03-07 - 2025-03-08") == .Some("2025-03-07 00:00:00") }
+test "event date 42" { assert ruby_date("2025-03-08") == .Some("2025-03-08 00:00:00") }
+test "event date 43" { assert ruby_date("2025-03-14") == .Some("2025-03-14 00:00:00") }
+test "event date 44" { assert ruby_date("2025-03-15") == .Some("2025-03-15 00:00:00") }
+test "event date 45" { assert ruby_date("2025-03-16") == .Some("2025-03-16 00:00:00") }
+test "event date 46" { assert ruby_date("2025-03-22") == .Some("2025-03-22 00:00:00") }
+test "event date 47" { assert ruby_date("2025-03-29") == .Some("2025-03-29 00:00:00") }
+test "event date 48" { assert ruby_date("2025-03-30") == .Some("2025-03-30 00:00:00") }
+test "event date 49" { assert ruby_date("2025-04-05") == .Some("2025-04-05 00:00:00") }
+test "event date 50" { assert ruby_date("2025-04-05 - 2025-04-06") == .Some("2025-04-05 00:00:00") }
+test "event date 51" { assert ruby_date("2025-04-11") == .Some("2025-04-11 00:00:00") }
+test "event date 52" { assert ruby_date("2025-04-19") == .Some("2025-04-19 00:00:00") }
+test "event date 53" { assert ruby_date("2025-04-25") == .Some("2025-04-25 00:00:00") }
+test "event date 54" { assert ruby_date("2025-04-27") == .Some("2025-04-27 00:00:00") }
+test "event date 55" { assert ruby_date("2025-05-03") == .Some("2025-05-03 00:00:00") }
+test "event date 56" { assert ruby_date("2025-05-04") == .Some("2025-05-04 00:00:00") }
+test "event date 57" { assert ruby_date("2025-05-09") == .Some("2025-05-09 00:00:00") }
+test "event date 58" { assert ruby_date("2025-05-10") == .Some("2025-05-10 00:00:00") }
+test "event date 59" { assert ruby_date("2025-05-14") == .Some("2025-05-14 00:00:00") }
+test "event date 60" { assert ruby_date("2025-05-17") == .Some("2025-05-17 00:00:00") }
+test "event date 61" { assert ruby_date("2025-05-22") == .Some("2025-05-22 00:00:00") }
+test "event date 62" { assert ruby_date("2025-05-25") == .Some("2025-05-25 00:00:00") }
+test "event date 63" { assert ruby_date("2025-05-29") == .Some("2025-05-29 00:00:00") }
+test "event date 64" { assert ruby_date("2025-06-07") == .Some("2025-06-07 00:00:00") }
+test "event date 65" { assert ruby_date("2025-06-08") == .Some("2025-06-08 00:00:00") }
+test "event date 66" { assert ruby_date("2025-06-13") == .Some("2025-06-13 00:00:00") }
+test "event date 67" { assert ruby_date("2025-06-14 - 2025-06-15") == .Some("2025-06-14 00:00:00") }
+test "event date 68" { assert ruby_date("2025-06-20") == .Some("2025-06-20 00:00:00") }
+test "event date 69" { assert ruby_date("2025-06-21") == .Some("2025-06-21 00:00:00") }
+test "event date 70" { assert ruby_date("2025-06-22") == .Some("2025-06-22 00:00:00") }
+test "event date 71" { assert ruby_date("2025-06-28") == .Some("2025-06-28 00:00:00") }
+test "event date 72" { assert ruby_date("2025-07-05") == .Some("2025-07-05 00:00:00") }
+test "event date 73" { assert ruby_date("2025-07-06") == .Some("2025-07-06 00:00:00") }
+test "event date 74" { assert ruby_date("2025-07-11 - 2025-07-13") == .Some("2025-07-11 00:00:00") }
+test "event date 75" { assert ruby_date("2025-07-12") == .Some("2025-07-12 00:00:00") }
+test "event date 76" { assert ruby_date("2025-07-13") == .Some("2025-07-13 00:00:00") }
+test "event date 77" { assert ruby_date("2025-07-17") == .Some("2025-07-17 00:00:00") }
+test "event date 78" { assert ruby_date("2025-07-24 - 2025-07-27") == .Some("2025-07-24 00:00:00") }
+test "event date 79" { assert ruby_date("2025-07-26") == .Some("2025-07-26 00:00:00") }
+test "event date 80" { assert ruby_date("2025-08-06") == .Some("2025-08-06 00:00:00") }
+test "event date 81" { assert ruby_date("2025-08-06 - 2025-08-09") == .Some("2025-08-06 00:00:00") }
+test "event date 82" { assert ruby_date("2025-08-08") == .Some("2025-08-08 00:00:00") }
+test "event date 83" { assert ruby_date("2025-08-09") == .Some("2025-08-09 00:00:00") }
+test "event date 84" { assert ruby_date("2025-08-10") == .Some("2025-08-10 00:00:00") }
+test "event date 85" { assert ruby_date("2025-08-14") == .Some("2025-08-14 00:00:00") }
+test "event date 86" { assert ruby_date("2025-08-15") == .Some("2025-08-15 00:00:00") }
+test "event date 87" { assert ruby_date("2025-08-15 - 2025-08-17") == .Some("2025-08-15 00:00:00") }
+test "event date 88" { assert ruby_date("2025-08-22") == .Some("2025-08-22 00:00:00") }
+test "event date 89" { assert ruby_date("2025-08-23") == .Some("2025-08-23 00:00:00") }
+test "event date 90" { assert ruby_date("2025-08-24") == .Some("2025-08-24 00:00:00") }
+test "event date 91" { assert ruby_date("2025-08-30 - 2025-08-31") == .Some("2025-08-30 00:00:00") }
+test "event date 92" { assert ruby_date("2025-09-07") == .Some("2025-09-07 00:00:00") }
+test "event date 93" { assert ruby_date("2025-09-12") == .Some("2025-09-12 00:00:00") }
+test "event date 94" { assert ruby_date("2025-09-13") == .Some("2025-09-13 00:00:00") }
+test "event date 95" { assert ruby_date("2025-09-14 - 2025-09-14") == .Some("2025-09-14 00:00:00") }
+test "event date 96" { assert ruby_date("2025-09-17 - 2025-09-17") == .Some("2025-09-17 00:00:00") }
+test "event date 97" { assert ruby_date("2025-09-19") == .Some("2025-09-19 00:00:00") }
+test "event date 98" { assert ruby_date("2025-09-19 - 2025-09-20") == .Some("2025-09-19 00:00:00") }
+test "event date 99" { assert ruby_date("2025-09-20") == .Some("2025-09-20 00:00:00") }
+test "event date 100" { assert ruby_date("2025-09-21") == .Some("2025-09-21 00:00:00") }
+test "event date 101" { assert ruby_date("2025-09-21 - 2025-09-21") == .Some("2025-09-21 00:00:00") }
+test "event date 102" { assert ruby_date("2025-09-27") == .Some("2025-09-27 00:00:00") }
+test "event date 103" { assert ruby_date("2025-10-10 - 2025-10-11") == .Some("2025-10-10 00:00:00") }
+test "event date 104" { assert ruby_date("2025-10-14") == .Some("2025-10-14 00:00:00") }
+test "event date 105" { assert ruby_date("2025-10-17 - 2025-10-18") == .Some("2025-10-17 00:00:00") }
+test "event date 106" { assert ruby_date("2025-10-18") == .Some("2025-10-18 00:00:00") }
+test "event date 107" { assert ruby_date("2025-10-18 - 2025-10-18") == .Some("2025-10-18 00:00:00") }
+test "event date 108" { assert ruby_date("2025-10-19") == .Some("2025-10-19 00:00:00") }
+test "event date 109" { assert ruby_date("2025-10-24") == .Some("2025-10-24 00:00:00") }
+test "event date 110" { assert ruby_date("2025-10-24 - 2025-10-24") == .Some("2025-10-24 00:00:00") }
+test "event date 111" { assert ruby_date("2025-10-25") == .Some("2025-10-25 00:00:00") }
+test "event date 112" { assert ruby_date("2025-10-26") == .Some("2025-10-26 00:00:00") }
+test "event date 113" { assert ruby_date("2025-11-06 - 2025-11-06") == .Some("2025-11-06 00:00:00") }
+test "event date 114" { assert ruby_date("2025-11-07 - 2025-11-07") == .Some("2025-11-07 00:00:00") }
+test "event date 115" { assert ruby_date("2025-11-07 - 2025-11-08") == .Some("2025-11-07 00:00:00") }
+test "event date 116" { assert ruby_date("2025-11-08") == .Some("2025-11-08 00:00:00") }
+test "event date 117" { assert ruby_date("2025-11-08 - 2025-11-09") == .Some("2025-11-08 00:00:00") }
+test "event date 118" { assert ruby_date("2025-11-12 - 2025-11-12") == .Some("2025-11-12 00:00:00") }
+test "event date 119" { assert ruby_date("2025-11-14") == .Some("2025-11-14 00:00:00") }
+test "event date 120" { assert ruby_date("2025-11-14 - 2025-11-14") == .Some("2025-11-14 00:00:00") }
+test "event date 121" { assert ruby_date("2025-11-15") == .Some("2025-11-15 00:00:00") }
+test "event date 122" { assert ruby_date("2025-11-15 - 2025-11-15") == .Some("2025-11-15 00:00:00") }
+test "event date 123" { assert ruby_date("2025-11-21") == .Some("2025-11-21 00:00:00") }
+test "event date 124" { assert ruby_date("2025-11-21 - 2025-11-21") == .Some("2025-11-21 00:00:00") }
+test "event date 125" { assert ruby_date("2025-11-22") == .Some("2025-11-22 00:00:00") }
+test "event date 126" { assert ruby_date("2025-11-23 - 2025-11-23") == .Some("2025-11-23 00:00:00") }
+test "event date 127" { assert ruby_date("2025-11-28") == .Some("2025-11-28 00:00:00") }
+test "event date 128" { assert ruby_date("2025-11-29") == .Some("2025-11-29 00:00:00") }
+test "event date 129" { assert ruby_date("2025-11-30") == .Some("2025-11-30 00:00:00") }
+test "event date 130" { assert ruby_date("2025-12-07") == .Some("2025-12-07 00:00:00") }
+test "event date 131" { assert ruby_date("2025-12-07 - 2025-12-07") == .Some("2025-12-07 00:00:00") }
+test "event date 132" { assert ruby_date("2025-12-08") == .Some("2025-12-08 00:00:00") }
+test "event date 133" { assert ruby_date("2025-12-12") == .Some("2025-12-12 00:00:00") }
+test "event date 134" { assert ruby_date("2025-12-12 - 2025-12-13") == .Some("2025-12-12 00:00:00") }
+test "event date 135" { assert ruby_date("2025-12-13") == .Some("2025-12-13 00:00:00") }
+test "event date 136" { assert ruby_date("2025-12-14") == .Some("2025-12-14 00:00:00") }
+test "event date 137" { assert ruby_date("2025-12-19 - 2025-12-20") == .Some("2025-12-19 00:00:00") }
+test "event date 138" { assert ruby_date("2025-12-20") == .Some("2025-12-20 00:00:00") }
+test "event date 139" { assert ruby_date("2025-12-20 - 2025-12-20") == .Some("2025-12-20 00:00:00") }
+test "event date 140" { assert ruby_date("2025-12-21") == .Some("2025-12-21 00:00:00") }
+test "event date 141" { assert ruby_date("2025-12-21 - 2025-12-21") == .Some("2025-12-21 00:00:00") }
+test "event date 142" { assert ruby_date("2026-01-09") == .Some("2026-01-09 00:00:00") }
+test "event date 143" { assert ruby_date("2026-01-10") == .Some("2026-01-10 00:00:00") }
+test "event date 144" { assert ruby_date("2026-01-11 - 2026-12-11") == .Some("2026-01-11 00:00:00") }
+test "event date 145" { assert ruby_date("2026-01-22") == .Some("2026-01-22 00:00:00") }
+test "event date 146" { assert ruby_date("2026-01-23 - 2026-01-23") == .Some("2026-01-23 00:00:00") }
+test "event date 147" { assert ruby_date("2026-01-30") == .Some("2026-01-30 00:00:00") }
+test "event date 148" { assert ruby_date("2026-01-30 - 2026-01-31") == .Some("2026-01-30 00:00:00") }
+test "event date 149" { assert ruby_date("2026-01-31 - 2026-01-31") == .Some("2026-01-31 00:00:00") }
+test "event date 150" { assert ruby_date("2026-02-01") == .Some("2026-02-01 00:00:00") }
+test "event date 151" { assert ruby_date("2026-02-01 - 2026-02-01") == .Some("2026-02-01 00:00:00") }
+test "event date 152" { assert ruby_date("2026-02-04 - 2026-02-04") == .Some("2026-02-04 00:00:00") }
+test "event date 153" { assert ruby_date("2026-02-06") == .Some("2026-02-06 00:00:00") }
+test "event date 154" { assert ruby_date("2026-02-12 - 2026-02-12") == .Some("2026-02-12 00:00:00") }
+test "event date 155" { assert ruby_date("2026-02-13") == .Some("2026-02-13 00:00:00") }
+test "event date 156" { assert ruby_date("2026-02-13 - 2026-02-13") == .Some("2026-02-13 00:00:00") }
+test "event date 157" { assert ruby_date("2026-02-14") == .Some("2026-02-14 00:00:00") }
+test "event date 158" { assert ruby_date("2026-02-14 - 2026-02-14") == .Some("2026-02-14 00:00:00") }
+test "event date 159" { assert ruby_date("2026-02-15") == .Some("2026-02-15 00:00:00") }
+test "event date 160" { assert ruby_date("2026-02-18 - 2026-02-18") == .Some("2026-02-18 00:00:00") }
+test "event date 161" { assert ruby_date("2026-02-19") == .Some("2026-02-19 00:00:00") }
+test "event date 162" { assert ruby_date("2026-02-20") == .Some("2026-02-20 00:00:00") }
+test "event date 163" { assert ruby_date("2026-02-21") == .Some("2026-02-21 00:00:00") }
+test "event date 164" { assert ruby_date("2026-02-22") == .Some("2026-02-22 00:00:00") }
+test "event date 165" { assert ruby_date("2026-02-27 - 2026-02-28") == .Some("2026-02-27 00:00:00") }
+test "event date 166" { assert ruby_date("2026-02-28 - 2026-02-28") == .Some("2026-02-28 00:00:00") }
+test "event date 167" { assert ruby_date("2026-03-01") == .Some("2026-03-01 00:00:00") }
+test "event date 168" { assert ruby_date("2026-03-06 - 2026-03-07") == .Some("2026-03-06 00:00:00") }
+test "event date 169" { assert ruby_date("2026-03-07") == .Some("2026-03-07 00:00:00") }
+test "event date 170" { assert ruby_date("2026-03-07 - 2026-03-07") == .Some("2026-03-07 00:00:00") }
+test "event date 171" { assert ruby_date("2026-03-08") == .Some("2026-03-08 00:00:00") }
+test "event date 172" { assert ruby_date("2026-03-13 - 2026-03-14") == .Some("2026-03-13 00:00:00") }
+test "event date 173" { assert ruby_date("2026-03-14") == .Some("2026-03-14 00:00:00") }
+test "event date 174" { assert ruby_date("2026-03-14 - 2026-03-14") == .Some("2026-03-14 00:00:00") }
+test "event date 175" { assert ruby_date("2026-03-15") == .Some("2026-03-15 00:00:00") }
+test "event date 176" { assert ruby_date("2026-03-15 - 2026-03-15") == .Some("2026-03-15 00:00:00") }
+test "event date 177" { assert ruby_date("2026-03-20") == .Some("2026-03-20 00:00:00") }
+test "event date 178" { assert ruby_date("2026-03-21") == .Some("2026-03-21 00:00:00") }
+test "event date 179" { assert ruby_date("2026-03-21 - 2026-03-21") == .Some("2026-03-21 00:00:00") }
+test "event date 180" { assert ruby_date("2026-03-22") == .Some("2026-03-22 00:00:00") }
+test "event date 181" { assert ruby_date("2026-03-27 - 2026-03-28") == .Some("2026-03-27 00:00:00") }
+test "event date 182" { assert ruby_date("2026-03-28") == .Some("2026-03-28 00:00:00") }
+test "event date 183" { assert ruby_date("2026-03-28 - 2026-03-29") == .Some("2026-03-28 00:00:00") }
+test "event date 184" { assert ruby_date("2026-04-03") == .Some("2026-04-03 00:00:00") }
+test "event date 185" { assert ruby_date("2026-04-04") == .Some("2026-04-04 00:00:00") }
+test "event date 186" { assert ruby_date("2026-04-10 - 2026-04-11") == .Some("2026-04-10 00:00:00") }
+test "event date 187" { assert ruby_date("2026-04-11") == .Some("2026-04-11 00:00:00") }
+test "event date 188" { assert ruby_date("2026-04-11 - 2026-04-11") == .Some("2026-04-11 00:00:00") }
+test "event date 189" { assert ruby_date("2026-04-17") == .Some("2026-04-17 00:00:00") }
+test "event date 190" { assert ruby_date("2026-04-18") == .Some("2026-04-18 00:00:00") }
+test "event date 191" { assert ruby_date("2026-04-19") == .Some("2026-04-19 00:00:00") }
+test "event date 192" { assert ruby_date("2026-04-23") == .Some("2026-04-23 00:00:00") }
+test "event date 193" { assert ruby_date("2026-04-24") == .Some("2026-04-24 00:00:00") }
+test "event date 194" { assert ruby_date("2026-04-25") == .Some("2026-04-25 00:00:00") }
+test "event date 195" { assert ruby_date("2026-05-02") == .Some("2026-05-02 00:00:00") }
+test "event date 196" { assert ruby_date("2026-05-03") == .Some("2026-05-03 00:00:00") }
+test "event date 197" { assert ruby_date("2026-05-04") == .Some("2026-05-04 00:00:00") }
+test "event date 198" { assert ruby_date("2026-05-08") == .Some("2026-05-08 00:00:00") }
+test "event date 199" { assert ruby_date("2026-05-08 - 2026-05-09") == .Some("2026-05-08 00:00:00") }
+test "event date 200" { assert ruby_date("2026-05-09") == .Some("2026-05-09 00:00:00") }
+test "event date 201" { assert ruby_date("2026-05-14") == .Some("2026-05-14 00:00:00") }
+test "event date 202" { assert ruby_date("2026-05-14 - 2026-05-14") == .Some("2026-05-14 00:00:00") }
+test "event date 203" { assert ruby_date("2026-05-15") == .Some("2026-05-15 00:00:00") }
+test "event date 204" { assert ruby_date("2026-05-16") == .Some("2026-05-16 00:00:00") }
+test "event date 205" { assert ruby_date("2026-05-18 - 2026-05-18") == .Some("2026-05-18 00:00:00") }
+test "event date 206" { assert ruby_date("2026-05-18 - 2026-05-22") == .Some("2026-05-18 00:00:00") }
+test "event date 207" { assert ruby_date("2026-05-19 - 2026-05-19") == .Some("2026-05-19 00:00:00") }
+test "event date 208" { assert ruby_date("2026-05-20") == .Some("2026-05-20 00:00:00") }
+test "event date 209" { assert ruby_date("2026-05-22") == .Some("2026-05-22 00:00:00") }
+test "event date 210" { assert ruby_date("2026-05-22 - 2026-05-22") == .Some("2026-05-22 00:00:00") }
+test "event date 211" { assert ruby_date("2026-05-23") == .Some("2026-05-23 00:00:00") }
+test "event date 212" { assert ruby_date("2026-05-23 - 2026-05-23") == .Some("2026-05-23 00:00:00") }
+test "event date 213" { assert ruby_date("2026-05-25") == .Some("2026-05-25 00:00:00") }
+test "event date 214" { assert ruby_date("2026-05-29") == .Some("2026-05-29 00:00:00") }
+test "event date 215" { assert ruby_date("2026-05-29 - 2026-05-29") == .Some("2026-05-29 00:00:00") }
+test "event date 216" { assert ruby_date("2026-05-30 - 2026-05-30") == .Some("2026-05-30 00:00:00") }
+test "event date 217" { assert ruby_date("2026-05-31") == .Some("2026-05-31 00:00:00") }
+test "event date 218" { assert ruby_date("2026-05-31 - 2026-05-31") == .Some("2026-05-31 00:00:00") }
+test "event date 219" { assert ruby_date("2026-06-01 - 2026-06-01") == .Some("2026-06-01 00:00:00") }
+test "event date 220" { assert ruby_date("2026-06-07") == .Some("2026-06-07 00:00:00") }
+test "event date 221" { assert ruby_date("2026-06-07 - 2026-06-07") == .Some("2026-06-07 00:00:00") }
+test "event date 222" { assert ruby_date("2026-06-13") == .Some("2026-06-13 00:00:00") }
+test "event date 223" { assert ruby_date("2026-06-14") == .Some("2026-06-14 00:00:00") }
+test "event date 224" { assert ruby_date("2026-06-15") == .Some("2026-06-15 00:00:00") }
+test "event date 225" { assert ruby_date("2026-06-19") == .Some("2026-06-19 00:00:00") }
+test "event date 226" { assert ruby_date("2026-06-19 - 2026-06-20") == .Some("2026-06-19 00:00:00") }
+test "event date 227" { assert ruby_date("2026-06-20") == .Some("2026-06-20 00:00:00") }
+test "event date 228" { assert ruby_date("2026-06-26") == .Some("2026-06-26 00:00:00") }
+test "event date 229" { assert ruby_date("2026-06-26 - 2026-06-26") == .Some("2026-06-26 00:00:00") }
+test "event date 230" { assert ruby_date("2026-06-26 - 2026-06-27") == .Some("2026-06-26 00:00:00") }
+test "event date 231" { assert ruby_date("2026-06-27") == .Some("2026-06-27 00:00:00") }
+test "event date 232" { assert ruby_date("2026-06-28") == .Some("2026-06-28 00:00:00") }
+test "event date 233" { assert ruby_date("2026-07-09") == .Some("2026-07-09 00:00:00") }
+test "event date 234" { assert ruby_date("2026-07-09 - 2026-07-12") == .Some("2026-07-09 00:00:00") }
+test "event date 235" { assert ruby_date("2026-07-10") == .Some("2026-07-10 00:00:00") }
+test "event date 236" { assert ruby_date("2026-07-11") == .Some("2026-07-11 00:00:00") }
+test "event date 237" { assert ruby_date("2026-07-24") == .Some("2026-07-24 00:00:00") }
+test "event date 238" { assert ruby_date("2026-07-26") == .Some("2026-07-26 00:00:00") }
+test "event date 239" { assert ruby_date("2026-07-31") == .Some("2026-07-31 00:00:00") }
+test "event date 240" { assert ruby_date("2026-07-31 - 2026-07-31") == .Some("2026-07-31 00:00:00") }
+test "event date 241" { assert ruby_date("2026-08-01") == .Some("2026-08-01 00:00:00") }
+test "event date 242" { assert ruby_date("2026-08-01 - 2026-08-01") == .Some("2026-08-01 00:00:00") }
+test "event date 243" { assert ruby_date("2026-08-04 - 2026-08-04") == .Some("2026-08-04 00:00:00") }
+test "event date 244" { assert ruby_date("2026-08-04 - 2026-08-09") == .Some("2026-08-04 00:00:00") }
+test "event date 245" { assert ruby_date("2026-08-05") == .Some("2026-08-05 00:00:00") }
+test "event date 246" { assert ruby_date("2026-08-06") == .Some("2026-08-06 00:00:00") }
+test "event date 247" { assert ruby_date("2026-08-14") == .Some("2026-08-14 00:00:00") }
+test "event date 248" { assert ruby_date("2026-08-14 - 2026-08-15") == .Some("2026-08-14 00:00:00") }
+test "event date 249" { assert ruby_date("2026-08-15") == .Some("2026-08-15 00:00:00") }
+test "event date 250" { assert ruby_date("2026-08-20") == .Some("2026-08-20 00:00:00") }
+test "event date 251" { assert ruby_date("2026-08-21") == .Some("2026-08-21 00:00:00") }
+test "event date 252" { assert ruby_date("2026-08-22") == .Some("2026-08-22 00:00:00") }
+test "event date 253" { assert ruby_date("2026-08-22 - 2026-08-22") == .Some("2026-08-22 00:00:00") }
+test "event date 254" { assert ruby_date("2026-08-29 - 2026-08-29") == .Some("2026-08-29 00:00:00") }
+test "event date 255" { assert ruby_date("2026-08-29 - 2026-08-30") == .Some("2026-08-29 00:00:00") }
+test "event date 256" { assert ruby_date("2026-08-30") == .Some("2026-08-30 00:00:00") }
+test "event date 257" { assert ruby_date("2026-09-04") == .Some("2026-09-04 00:00:00") }
+test "event date 258" { assert ruby_date("2026-09-06 - 2026-09-06") == .Some("2026-09-06 00:00:00") }
+test "event date 259" { assert ruby_date("2026-09-11 - 2026-09-12") == .Some("2026-09-11 00:00:00") }
+test "event date 260" { assert ruby_date("2026-09-12 - 2026-09-13") == .Some("2026-09-12 00:00:00") }
+test "event date 261" { assert ruby_date("2026-09-13") == .Some("2026-09-13 00:00:00") }
+test "event date 262" { assert ruby_date("2026-09-19") == .Some("2026-09-19 00:00:00") }
+test "event date 263" { assert ruby_date("2026-09-19 - 2026-09-19") == .Some("2026-09-19 00:00:00") }
+test "event date 264" { assert ruby_date("2026-09-20") == .Some("2026-09-20 00:00:00") }
+test "event date 265" { assert ruby_date("2026-09-23") == .Some("2026-09-23 00:00:00") }
+test "event date 266" { assert ruby_date("2026-09-25") == .Some("2026-09-25 00:00:00") }
+test "event date 267" { assert ruby_date("2026-09-26 - 2026-09-26") == .Some("2026-09-26 00:00:00") }
+test "event date 268" { assert ruby_date("2026-09-27") == .Some("2026-09-27 00:00:00") }
+test "event date 269" { assert ruby_date("2026-10-02") == .Some("2026-10-02 00:00:00") }
+test "event date 270" { assert ruby_date("2026-10-03") == .Some("2026-10-03 00:00:00") }
+test "event date 271" { assert ruby_date("2026-10-03 - 2026-10-03") == .Some("2026-10-03 00:00:00") }
+test "event date 272" { assert ruby_date("2026-10-09 - 2026-10-10") == .Some("2026-10-09 00:00:00") }
+test "event date 273" { assert ruby_date("2026-10-11") == .Some("2026-10-11 00:00:00") }
+test "event date 274" { assert ruby_date("2026-10-11 - 2026-10-11") == .Some("2026-10-11 00:00:00") }
+test "event date 275" { assert ruby_date("2026-10-16") == .Some("2026-10-16 00:00:00") }
+test "event date 276" { assert ruby_date("2026-10-17") == .Some("2026-10-17 00:00:00") }
+test "event date 277" { assert ruby_date("2026-10-17 - 2026-10-17") == .Some("2026-10-17 00:00:00") }
+test "event date 278" { assert ruby_date("2026-10-18") == .Some("2026-10-18 00:00:00") }
+test "event date 279" { assert ruby_date("2026-10-18 - 2026-10-18") == .Some("2026-10-18 00:00:00") }
+test "event date 280" { assert ruby_date("2026-10-23") == .Some("2026-10-23 00:00:00") }
+test "event date 281" { assert ruby_date("2026-10-23 - 2026-10-24") == .Some("2026-10-23 00:00:00") }
+test "event date 282" { assert ruby_date("2026-10-24") == .Some("2026-10-24 00:00:00") }
+test "event date 283" { assert ruby_date("2026-10-24 - 2026-10-24") == .Some("2026-10-24 00:00:00") }
+test "event date 284" { assert ruby_date("2026-10-25") == .Some("2026-10-25 00:00:00") }
+test "event date 285" { assert ruby_date("2026-10-25 - 2026-10-25") == .Some("2026-10-25 00:00:00") }
+test "event date 286" { assert ruby_date("2026-11-01 - 2026-11-01") == .Some("2026-11-01 00:00:00") }
+test "event date 287" { assert ruby_date("2026-11-06") == .Some("2026-11-06 00:00:00") }
+test "event date 288" { assert ruby_date("2026-11-07") == .Some("2026-11-07 00:00:00") }
+test "event date 289" { assert ruby_date("2026-11-07 - 2026-11-08") == .Some("2026-11-07 00:00:00") }
+test "event date 290" { assert ruby_date("2026-11-12") == .Some("2026-11-12 00:00:00") }
+test "event date 291" { assert ruby_date("2026-11-13") == .Some("2026-11-13 00:00:00") }
+test "event date 292" { assert ruby_date("2026-11-14") == .Some("2026-11-14 00:00:00") }
+test "event date 293" { assert ruby_date("2026-11-14 - 2026-11-14") == .Some("2026-11-14 00:00:00") }
+test "event date 294" { assert ruby_date("2026-11-15") == .Some("2026-11-15 00:00:00") }
+test "event date 295" { assert ruby_date("2026-11-15 - 2026-11-15") == .Some("2026-11-15 00:00:00") }
+test "event date 296" { assert ruby_date("2026-11-20") == .Some("2026-11-20 00:00:00") }
+test "event date 297" { assert ruby_date("2026-11-20 - 2026-11-20") == .Some("2026-11-20 00:00:00") }
+test "event date 298" { assert ruby_date("2026-11-26") == .Some("2026-11-26 00:00:00") }
+test "event date 299" { assert ruby_date("2026-12-05 - 2026-12-05") == .Some("2026-12-05 00:00:00") }
+test "event date 300" { assert ruby_date("2026-12-06") == .Some("2026-12-06 00:00:00") }
+test "event date 301" { assert ruby_date("2026-12-07 - 2026-12-07") == .Some("2026-12-07 00:00:00") }
+test "event date 302" { assert ruby_date("2026-12-09") == .Some("2026-12-09 00:00:00") }
+test "event date 303" { assert ruby_date("2026-12-10") == .Some("2026-12-10 00:00:00") }
+test "event date 304" { assert ruby_date("2026-12-10 - 2026-12-10") == .Some("2026-12-10 00:00:00") }
+test "event date 305" { assert ruby_date("2026-12-11") == .Some("2026-12-11 00:00:00") }
+test "event date 306" { assert ruby_date("2026-12-11 - 2026-12-11") == .Some("2026-12-11 00:00:00") }
+test "event date 307" { assert ruby_date("2026-12-11 - 2026-12-13") == .Some("2026-12-11 00:00:00") }
+test "event date 308" { assert ruby_date("2026-12-12") == .Some("2026-12-12 00:00:00") }
+test "event date 309" { assert ruby_date("2026-12-13") == .Some("2026-12-13 00:00:00") }
+test "event date 310" { assert ruby_date("2026-12-13 - 2026-12-13") == .Some("2026-12-13 00:00:00") }
+test "event date 311" { assert ruby_date("2026-12-15") == .Some("2026-12-15 00:00:00") }
+test "event date 312" { assert ruby_date("2026-12-18") == .Some("2026-12-18 00:00:00") }
+test "event date 313" { assert ruby_date("2026-12-18 - 2026-12-18") == .Some("2026-12-18 00:00:00") }
+test "event date 314" { assert ruby_date("2026-12-18 - 2026-12-19") == .Some("2026-12-18 00:00:00") }
+test "event date 315" { assert ruby_date("2026-12-19") == .Some("2026-12-19 00:00:00") }
+test "event date 316" { assert ruby_date("2026-12-19 - 2026-12-19") == .Some("2026-12-19 00:00:00") }
+test "event date 317" { assert ruby_date("2026-12-24") == .Some("2026-12-24 00:00:00") }
+test "event date 318" { assert ruby_date("2027-01-09") == .Some("2027-01-09 00:00:00") }
+test "event date 319" { assert ruby_date("2027-01-30 - 2027-01-31") == .Some("2027-01-30 00:00:00") }
+test "event date 320" { assert ruby_date("2027-02-11 - 2027-02-11") == .Some("2027-02-11 00:00:00") }
+test "event date 321" { assert ruby_date("2027-02-27 - 2027-02-28") == .Some("2027-02-27 00:00:00") }
+test "event date 322" { assert ruby_date("2027-03-06 - 2027-03-06") == .Some("2027-03-06 00:00:00") }
+test "event date 323" { assert ruby_date("2027-03-07 - 2027-03-07") == .Some("2027-03-07 00:00:00") }
+test "event date 324" { assert ruby_date("2027-03-12 - 2027-03-13") == .Some("2027-03-12 00:00:00") }
+test "event date 325" { assert ruby_date("2027-03-19 - 2027-03-20") == .Some("2027-03-19 00:00:00") }
+test "event date 326" { assert ruby_date("2027-05-28") == .Some("2027-05-28 00:00:00") }
+test "event date 327" { assert ruby_date("2027-07-31 - 2027-08-01") == .Some("2027-07-31 00:00:00") }
+test "event date 328" { assert ruby_date("21st of December") == .None }
+test "event date 329" { assert ruby_date("23 November 2024") == .Some("2024-11-23 00:00:00") }
+test "event date 330" { assert ruby_date("23-24 September 2022") == .Some("2022-09-24 00:00:00") }
+test "event date 331" { assert ruby_date("23/11/2025") == .Some("2025-11-23 00:00:00") }
+test "event date 332" { assert ruby_date("24th of August") == .None }
+test "event date 333" { assert ruby_date("25th of MAy") == .None }
+test "event date 334" { assert ruby_date("3/15/25") == .None }
+test "event date 335" { assert ruby_date("4/07/2024") == .Some("2024-07-04 00:00:00") }
+test "event date 336" { assert ruby_date("4/5/24") == .Some("2004-05-24 00:00:00") }
+test "event date 337" { assert ruby_date("5/4/2025") == .Some("2025-04-05 00:00:00") }
+test "event date 338" { assert ruby_date("6/14/24") == .None }
+test "event date 339" { assert ruby_date("6/24/23") == .None }
+test "event date 340" { assert ruby_date("6th April 2024") == .Some("2024-04-06 00:00:00") }
+test "event date 341" { assert ruby_date("7/28/23") == .None }
+test "event date 342" { assert ruby_date("7/8/2023") == .Some("2023-08-07 00:00:00") }
+test "event date 343" { assert ruby_date("8/12/2023") == .Some("2023-12-08 00:00:00") }
+test "event date 344" { assert ruby_date("9/13/24") == .None }
+test "event date 345" { assert ruby_date("9/8/2022") == .Some("2022-08-09 00:00:00") }
+test "event date 346" { assert ruby_date("April 12, 2024") == .Some("2024-04-12 00:00:00") }
+test "event date 347" { assert ruby_date("April 27, 2024") == .Some("2024-04-27 00:00:00") }
+test "event date 348" { assert ruby_date("April 29th, 2023") == .Some("2023-04-29 00:00:00") }
+test "event date 349" { assert ruby_date("August 16 and 17 2024 ") == .None }
+test "event date 350" { assert ruby_date("August 22nd") == .None }
+test "event date 351" { assert ruby_date("August 26, 2023") == .Some("2023-08-26 00:00:00") }
+test "event date 352" { assert ruby_date("August 3, 2024") == .Some("2024-08-03 00:00:00") }
+test "event date 353" { assert ruby_date("Dec 5th, 2024") == .Some("2024-12-05 00:00:00") }
+test "event date 354" { assert ruby_date("Dec. 4th, 2022") == .Some("2022-12-04 00:00:00") }
+test "event date 355" { assert ruby_date("December 14th, 2024") == .Some("2024-12-14 00:00:00") }
+test "event date 356" { assert ruby_date("December 16th, 2023") == .Some("2023-12-16 00:00:00") }
+test "event date 357" { assert ruby_date("December 2nd 2023") == .Some("2023-12-02 00:00:00") }
+test "event date 358" { assert ruby_date("December 7, 2024") == .Some("2024-12-07 00:00:00") }
+test "event date 359" { assert ruby_date("December 7th") == .None }
+test "event date 360" { assert ruby_date("December 8th, 2024") == .Some("2024-12-08 00:00:00") }
+test "event date 361" { assert ruby_date("Friday, August 9") == .None }
+test "event date 362" { assert ruby_date("Jan 27 & 28") == .Some("2028-01-27 00:00:00") }
+test "event date 363" { assert ruby_date("January 10th, 2025") == .Some("2025-01-10 00:00:00") }
+test "event date 364" { assert ruby_date("January 26-27 2024") == .Some("-0027-01-26 00:00:00") }
+test "event date 365" { assert ruby_date("January 31, 2025") == .Some("2025-01-31 00:00:00") }
+test "event date 366" { assert ruby_date("July 29 & 30, 2022") == .Some("2030-07-29 00:00:00") }
+test "event date 367" { assert ruby_date("June 10, 2023") == .Some("2023-06-10 00:00:00") }
+test "event date 368" { assert ruby_date("June 14 and 15, 2024") == .None }
+test "event date 369" { assert ruby_date("June 15, 2024") == .Some("2024-06-15 00:00:00") }
+test "event date 370" { assert ruby_date("June 1st, 2024") == .Some("2024-06-01 00:00:00") }
+test "event date 371" { assert ruby_date("June 21-24") == .Some("-0024-06-21 00:00:00") }
+test "event date 372" { assert ruby_date("June 22, 2024") == .Some("2024-06-22 00:00:00") }
+test "event date 373" { assert ruby_date("June 23 & 24, 2023") == .Some("2024-06-23 00:00:00") }
+test "event date 374" { assert ruby_date("June 30th, 2024") == .Some("2024-06-30 00:00:00") }
+test "event date 375" { assert ruby_date("March 10 & 11") == .Some("2011-03-10 00:00:00") }
+test "event date 376" { assert ruby_date("March 15, 2024") == .Some("2024-03-15 00:00:00") }
+test "event date 377" { assert ruby_date("March 23, 2024") == .Some("2024-03-23 00:00:00") }
+test "event date 378" { assert ruby_date("March 4-5") == .Some("-0005-03-04 00:00:00") }
+test "event date 379" { assert ruby_date("March 8-9, 2024") == .Some("-0009-03-08 00:00:00") }
+test "event date 380" { assert ruby_date("May 13, 2023") == .Some("2023-05-13 00:00:00") }
+test "event date 381" { assert ruby_date("May 18, 2024") == .Some("2024-05-18 00:00:00") }
+test "event date 382" { assert ruby_date("November 10th") == .None }
+test "event date 383" { assert ruby_date("November 12, 2023") == .Some("2023-11-12 00:00:00") }
+test "event date 384" { assert ruby_date("November 17, 2024") == .Some("2024-11-17 00:00:00") }
+test "event date 385" { assert ruby_date("November 18, 2023") == .Some("2023-11-18 00:00:00") }
+test "event date 386" { assert ruby_date("November 2nd, 2024") == .Some("2024-11-02 00:00:00") }
+test "event date 387" { assert ruby_date("October 12-13, 2024") == .Some("-0013-10-12 00:00:00") }
+test "event date 388" { assert ruby_date("October 13-14, 2023") == .Some("-0014-10-13 00:00:00") }
+test "event date 389" { assert ruby_date("October 15-16, 2022") == .Some("-0016-10-15 00:00:00") }
+test "event date 390" { assert ruby_date("October 20, 2023") == .Some("2023-10-20 00:00:00") }
+test "event date 391" { assert ruby_date("October 26, 2024") == .Some("2024-10-26 00:00:00") }
+test "event date 392" { assert ruby_date("October 27-28, 2023") == .Some("-0028-10-27 00:00:00") }
+test "event date 393" { assert ruby_date("October 6th, 2024") == .Some("2024-10-06 00:00:00") }
+test "event date 394" { assert ruby_date("Saturday  November 9th, 2024") == .Some("2024-11-09 00:00:00") }
+test "event date 395" { assert ruby_date("Saturday August 24, 2024") == .Some("2024-08-24 00:00:00") }
+test "event date 396" { assert ruby_date("Saturday January 13, 2024") == .Some("2024-01-13 00:00:00") }
+test "event date 397" { assert ruby_date("Saturday November 11th, 2023") == .Some("2023-11-11 00:00:00") }
+test "event date 398" { assert ruby_date("Saturday November 16th 2024") == .Some("2024-11-16 00:00:00") }
+test "event date 399" { assert ruby_date("Saturday, December 16th, 2023") == .Some("2023-12-16 00:00:00") }
+test "event date 400" { assert ruby_date("Saturday, January 27, 2024") == .Some("2024-01-27 00:00:00") }
+test "event date 401" { assert ruby_date("Saturday, July 13th, 2024") == .Some("2024-07-13 00:00:00") }
+test "event date 402" { assert ruby_date("Saturday, June 11, 2022") == .Some("2022-06-11 00:00:00") }
+test "event date 403" { assert ruby_date("Sept 6, 2024") == .Some("2024-09-06 00:00:00") }
+test "event date 404" { assert ruby_date("September 15, 2023") == .Some("2023-09-15 00:00:00") }
+test "event date 405" { assert ruby_date("September 20/21") == .Some("2021-09-20 00:00:00") }
+test "event date 406" { assert ruby_date("September 29,2023") == .Some("2023-09-29 00:00:00") }
+test "event date 407" { assert ruby_date("September 6-7, 2024") == .Some("-0007-09-06 00:00:00") }
+test "event date 408" { assert ruby_date("Sunday April 7th 2024") == .Some("2024-04-07 00:00:00") }
+test "event date 409" { assert ruby_date("Sunday July 7th 2024") == .Some("2024-07-07 00:00:00") }
+test "event date 410" { assert ruby_date("Sunday, December 3 2023") == .Some("2023-12-03 00:00:00") }
+test "event date 411" { assert ruby_date("Sunday, January 11, 2025") == .Some("2025-01-11 00:00:00") }
+test "event date 412" { assert ruby_date("Sunday, October 13") == .None }
+test "event date 413" { assert ruby_date("Sunday, October 27, 2024") == .Some("2024-10-27 00:00:00") }
+test "event date 414" { assert ruby_date("Thursday, Dec 19, 2024") == .Some("2024-12-19 00:00:00") }

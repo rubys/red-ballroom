@@ -4,6 +4,8 @@ namespace showcase
 /// `layouts/application.html.erb`, for a page without tabs. `logo: false` is `@nologo`.
 priv fn layout(s: Settings, main_class: str, body: http.SafeHtml, logo: bool = true) -> http.SafeHtml {
     let head = http.SafeHtml.raw_trusted(s.head.clone())
+    // `csrf_meta_tags`, which bin/capture-head leaves out of the captured head. This app checks
+    // Sec-Fetch-Site rather than a token, but showcase's scripts read the tags.
     let home = if logo {
         html"<a rel=\"home\" href=\"/\">\n  <img class=\"absolute right-4 top-4 w-28 -z-20\" src=\"/${s.logo}\" />\n</a>"
     } else {
@@ -14,6 +16,8 @@ priv fn layout(s: Settings, main_class: str, body: http.SafeHtml, logo: bool = t
     <html>
       <head>
         $head
+        <meta name="csrf-param" content="authenticity_token" />
+        <meta name="csrf-token" content="" />
       </head>
 
       <body data-controller='turbo-streams post-console-log' data-turbo-prefetch="false" data-locale="${s.locale}">

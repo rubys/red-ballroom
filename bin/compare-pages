@@ -1,6 +1,8 @@
 #!/usr/bin/env ruby
-# Compares the judges' pages as Rails and as this app draw them, for every judge in each of many
-# event databases: the heat list in each style that changes it.
+# Compares the judges' pages as Rails and as this app draw them, in each of many event databases:
+# the heat list for every judge, in each style that changes it, and heat pages for a sample of
+# judges and heats (ordinary, multi-dance slot by slot, fractional, and one that doesn't exist).
+# Pages this app doesn't draw yet (it answers 501) are counted, not compared.
 #
 #   bin/compare-pages [--out DIR] DATABASE...
 #
@@ -32,10 +34,21 @@ end
 
 STYLES = ['', '?style=emcee', '?style=recordings', '?style=cards']
 
-# Every judge, and one who doesn't exist.
+# Every judge, and one who doesn't exist; heat pages for up to three judges.
 def paths_for(db)
-  judges = sql(db, "SELECT id FROM people WHERE type = 'Judge' ORDER BY id") + ['999999']
-  judges.flat_map { |j| STYLES.map { |style| "/scores/#{j}/heatlist#{style}" } }
+  judges = sql(db, "SELECT id FROM people WHERE type = 'Judge' ORDER BY id")
+  lists = (judges + ['999999']).flat_map { |j| STYLES.map { |style| "/scores/#{j}/heatlist#{style}" } }
+  rng = Random.new(File.basename(db).sum)
+  shown = ->(n) { n.to_f == n.to_i ? n.to_i.to_s : n.to_s }
+  numbers = sql(db, "SELECT DISTINCT number FROM heats WHERE number >= 1 ORDER BY number").map(&:to_f)
+  multis = sql(db, "SELECT DISTINCT number FROM heats WHERE number >= 1 AND category = 'Multi' ORDER BY number").map(&:to_f)
+  fractions = numbers.reject { |n| n == n.to_i }
+  picks = ([numbers.first, numbers.last] + numbers.sample(12, random: rng) + fractions.sample(2, random: rng)).compact.uniq
+  heats = picks.map { |n| "heat/#{shown[n]}" }
+  multis.sample(3, random: rng).each { |n| (1..4).each { |slot| heats << "heat/#{shown[n]}/#{slot}" } }
+  heats << "heat/#{shown[(numbers.last || 0) + 1]}"
+  pages = judges.reject { |j| j == '0' }.sample(3, random: rng).flat_map { |j| heats.map { |h| "/scores/#{j}/#{h}" } }
+  lists + pages + (numbers.first ? ["/scores/999999/heat/#{shown[numbers.first]}"] : [])
 end
 
 def normalize(html)
@@ -84,6 +97,10 @@ ARGV.each_with_index do |original, index|
       res = Net::HTTP.start('127.0.0.1', port, read_timeout: 120) do |http|
         http.get(path, 'Host' => 'showcase.test', 'Accept' => 'text/html')
       end
+      if res.code == '501'
+        totals['not yet'] += 1
+        next
+      end
       if res.code.to_i != response['status']
         failures << [path, "status #{res.code} vs Rails #{response['status']}"]
         next
@@ -118,6 +135,7 @@ ARGV.each_with_index do |original, index|
     puts "-- #{index + 1}/#{ARGV.length} databases, #{totals['responses']} responses, #{(Time.now - started).round}s"
   end
 end
+puts "not drawn yet (501): #{totals['not yet']}"
 puts "databases: #{totals['databases']}, matched: #{totals['matched']}, mismatched: #{totals['mismatched']}, " \
   "Rails failed: #{totals['rails failed']}, responses compared: #{totals['responses']}, #{(Time.now - started).round}s"
 exit(totals['mismatched'].zero? && totals['rails failed'].zero? ? 0 : 1)

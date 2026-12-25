@@ -1,0 +1,245 @@
+/// The part of Ruby's `Date._parse` that Active Record uses to cast a free-text date, such as
+/// `events.date`, to a time: enough for the dates showcase's events have. `bin/date-oracle` checks
+/// it against Active Record for every event date in the databases.
+namespace showcase
+
+priv fn is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+priv fn is_word(b: u8) -> bool { is_digit(b) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 }
+priv fn is_space(b: u8) -> bool { b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8 }
+/// `[^-\d\s']`.
+priv fn is_filler(b: u8) -> bool { !(b == 45u8 || is_digit(b) || is_space(b) || b == 39u8) }
+
+priv fn digits_at(s: str, at: u64) -> u64 {
+    let i = at
+    while i < std.text.len(s) && is_digit(std.text.byte(s, i)) { i = i + 1 }
+    i
+}
+
+priv fn skip_filler(s: str, at: u64) -> u64 {
+    let i = at
+    while i < std.text.len(s) && is_filler(std.text.byte(s, i)) { i = i + 1 }
+    i
+}
+
+priv fn skip_space(s: str, at: u64) -> u64 {
+    let i = at
+    while i < std.text.len(s) && is_space(std.text.byte(s, i)) { i = i + 1 }
+    i
+}
+
+/// The month (1 to 12) whose abbreviation starts at `at`, if one does.
+priv fn month_at(s: str, at: u64) -> Option<i64> {
+    if at + 3 > std.text.len(s) { return .None }
+    let word = s[at..at + 3]
+    for k in 0..12u64 { if word == MONTHS[k] { return .Some(k.to_i64() + 1) } }
+    .None
+}
+
+/// `'?-?\d+` at `at`: its text and where it ends.
+priv fn number_at(s: str, at: u64, quote: bool, sign: bool) -> Option<(str, u64)> {
+    let i = at
+    if quote && i < std.text.len(s) && std.text.byte(s, i) == 39u8 { i = i + 1 }
+    if sign && i < std.text.len(s) && std.text.byte(s, i) == 45u8 { i = i + 1 }
+    let end = digits_at(s, i)
+    if end == i { return .None }
+    .Some((s[at..end].clone(), end))
+}
+
+/// The year that may follow a day and month: `\s*('?-?\d+)`, after any era, which these dates
+/// don't have.
+priv fn year_after(s: str, at: u64, comma: bool) -> Option<str> {
+    let i = skip_space(s, at)
+    if comma && i < std.text.len(s) && std.text.byte(s, i) == 44u8 { i = skip_space(s, i + 1) }
+    match number_at(s, i, true, true) { .Some(n) => .Some(n.0), .None => .None }
+}
+
+/// `_parse_eu`: `16 June 2024`.
+priv fn parse_eu(s: str) -> Option<(Option<str>, str, str)> {
+    for start in 0..std.text.len(s) {
+        let i = start
+        if std.text.byte(s, i) == 39u8 { i = i + 1 }
+        let end = digits_at(s, i)
+        if end == i { continue }
+        let day = s[i..end].clone()
+        let j = skip_space(s, skip_filler(s, end))
+        let .Some(mon) = month_at(s, j) else { continue }
+        let k = skip_filler(s, j + 3)
+        return .Some((year_after(s, k, false), "$mon", day))
+    }
+    .None
+}
+
+/// `_parse_us`: `June 16, 2024`.
+priv fn parse_us(s: str) -> Option<(Option<str>, str, str)> {
+    for start in 0..std.text.len(s) {
+        if start > 0 && is_word(std.text.byte(s, start - 1)) { continue }
+        let .Some(mon) = month_at(s, start) else { continue }
+        let j = skip_space(s, skip_filler(s, start + 3))
+        let .Some(day) = number_at(s, j, true, false) else { continue }
+        let k = skip_filler(s, day.1)
+        return .Some((year_after(s, k, true), "$mon", day.0))
+    }
+    .None
+}
+
+/// `_parse_iso` (`2024-06-16`), `_parse_sla` (`16/6/2024`) and `_parse_dot` (`16.6.2024`):
+/// three numbers, the third optional after a slash.
+priv fn parse_numbers(s: str, sep: u8) -> Option<(Option<str>, str, Option<str>)> {
+    for start in 0..std.text.len(s) {
+        let .Some(a) = number_at(s, start, true, true) else { continue }
+        if sep == 45u8 {
+            // `('?[-+]?\d+)-(\d+)-('?-?\d+)`
+            if a.1 >= std.text.len(s) || std.text.byte(s, a.1) != 45u8 { continue }
+            let .Some(b) = number_at(s, a.1 + 1, false, false) else { continue }
+            if b.1 >= std.text.len(s) || std.text.byte(s, b.1) != 45u8 { continue }
+            let .Some(c) = number_at(s, b.1 + 1, true, true) else { continue }
+            return .Some((.Some(a.0), b.0, .Some(c.0)))
+        }
+        if a.1 >= std.text.len(s) || std.text.byte(s, a.1) != sep { continue }
+        let .Some(b) = number_at(s, skip_space(s, a.1 + 1), true, false) else { continue }
+        if sep == 47u8 {
+            // `(?:\D\s*('?-?\d+))?`
+            let c: Option<str> = .None
+            if b.1 < std.text.len(s) && !is_digit(std.text.byte(s, b.1)) {
+                if number_at(s, skip_space(s, b.1 + 1), true, true) is .Some(n) { c = .Some(n.0) }
+            }
+            return .Some((.Some(a.0), b.0, c))
+        }
+        if b.1 >= std.text.len(s) || std.text.byte(s, b.1) != sep { continue }
+        let .Some(c) = number_at(s, skip_space(s, b.1 + 1), true, true) else { continue }
+        return .Some((.Some(a.0), b.0, .Some(c.0)))
+    }
+    .None
+}
+
+priv fn len_of(s: Option<str>) -> u64 { match s { .Some(t) => std.text.len(t), .None => 0 } }
+priv fn quoted(s: Option<str>) -> bool { match s { .Some(t) => std.text.len(t) > 0 && std.text.byte(t, 0) == 39u8, .None => false } }
+
+/// The integer in a part, skipping a leading quote.
+priv fn part_int(s: str) -> i64 {
+    let t = if std.text.len(s) > 0 && std.text.byte(s, 0) == 39u8 { s[1..std.text.len(s)].clone() } else { s.clone() }
+    leading_integer(t)
+}
+
+/// `s3e`: which of three parts is the year, the month and the day. Returns year (completed from
+/// two digits), month and day, each if known.
+priv fn s3e(move y0: Option<str>, move m0: str, move d0: Option<str>) -> (Option<i64>, Option<i64>, Option<i64>) {
+    let y = y0
+    let m: Option<str> = .Some(m0)
+    let d = d0
+    if y is .Some && d is .None { let oy = y.clone(); y = d.clone(); d = m.clone(); m = oy }
+    if y is .None {
+        if len_of(d.clone()) > 2 || quoted(d.clone()) { y = d.clone(); d = .None }
+    }
+    if y.clone() is .Some(text) {
+        // Trailing letters, as in `8th`, make it the day.
+        let i = 0u64
+        while i < std.text.len(text) && !(is_digit(std.text.byte(text, i)) || std.text.byte(text, i) == 45u8 || std.text.byte(text, i) == 43u8) { i = i + 1 }
+        if i < std.text.len(text) {
+            let bp = i
+            if std.text.byte(text, i) == 45u8 || std.text.byte(text, i) == 43u8 { i = i + 1 }
+            let e = digits_at(text, i)
+            if e < std.text.len(text) { y = d.clone(); d = .Some(text[bp..std.text.len(text)].clone()) }
+        }
+    }
+    if quoted(m.clone()) || len_of(m.clone()) > 2 { let oy = y.clone(); y = m.clone(); m = d.clone(); d = oy }
+    if quoted(d.clone()) || len_of(d.clone()) > 2 { let oy = y.clone(); y = d.clone(); d = oy }
+    let year: Option<i64> = match y {
+        .Some(text) => {
+            let n = part_int(text)
+            let short = !quoted(.Some(text.clone())) && std.text.len(text.replace("-", "").replace("+", "")) <= 2
+            .Some(if short && n >= 0 && n <= 99 { if n >= 69 { n + 1900 } else { n + 2000 } } else { n })
+        }
+        .None => .None,
+    }
+    let month: Option<i64> = match m { .Some(t) => .Some(part_int(t)), .None => .None }
+    let day: Option<i64> = match d { .Some(t) => .Some(part_int(t)), .None => .None }
+    (year, month, day)
+}
+
+priv fn leap(y: i64) -> bool { (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 }
+
+priv fn month_days(y: i64, m: i64) -> i64 {
+    if m == 2 { return if leap(y) { 29 } else { 28 } }
+    if m == 4 || m == 6 || m == 9 || m == 11 { 30 } else { 31 }
+}
+
+/// As `%Y` and `%m` write it: zero-padded, with a minus sign before the padding.
+priv fn pad(n: i64, width: u64) -> str {
+    let magnitude = if n < 0 { 0 - n } else { n }
+    let text = "$magnitude"
+    while std.text.len(text) < width { text = "0$text" }
+    if n < 0 { "-$text" } else { text }
+}
+
+/// What `Date._parse` keeps: `-+',./:@`, letters, digits and brackets.
+priv fn kept(b: u8) -> bool {
+    is_word(b) && b != 95u8 || b >= 128u8 || b == 45u8 || b == 43u8 || b == 39u8 || b == 44u8
+        || b == 46u8 || b == 47u8 || b == 58u8 || b == 64u8 || b == 91u8 || b == 93u8
+}
+
+/// `Date._parse` first turns each run of other characters into one space: `Jan 27 & 28` reads
+/// as `jan 27 28`.
+priv fn squeeze(s: str) -> str {
+    let out = ""
+    let start = 0u64
+    let i = 0u64
+    while i < std.text.len(s) {
+        if kept(std.text.byte(s, i)) { i = i + 1; continue }
+        out = "$out${s[start..i]} "
+        while i < std.text.len(s) && !kept(std.text.byte(s, i)) { i = i + 1 }
+        start = i
+    }
+    "$out${s[start..std.text.len(s)]}"
+}
+
+/// What Active Record casts `text` to, as it writes a time in SQL (`2024-06-16 00:00:00`), or
+/// none: no year, or a month or day out of range.
+pub fn ruby_date(text: str) -> Option<str> {
+    let s = squeeze(text.lower())
+    let parts: Option<(Option<str>, str, Option<str>)> = match parse_eu(s) {
+        .Some(p) => .Some((p.0, p.1, .Some(p.2))),
+        .None => match parse_us(s) {
+            .Some(p) => .Some((p.0, p.1, .Some(p.2))),
+            .None => match parse_numbers(s, 45u8) {
+                .Some(p) => .Some(p),
+                .None => match parse_numbers(s, 47u8) {
+                    .Some(p) => .Some(p),
+                    .None => parse_numbers(s, 46u8),
+                },
+            },
+        },
+    }
+    let .Some(p) = parts else { return .None }
+    // eu and us give the month as a number already, and the year first.
+    let ymd = s3e(p.0.clone(), p.1.clone(), p.2.clone())
+    let .Some(year) = ymd.0 else { return .None }
+    let month = ymd.1 ?? 1
+    let day = ymd.2 ?? 1
+    // `Time.utc` refuses these, and Active Record answers nil; a day past the month's end rolls over.
+    if month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+    let y = year
+    let m = month
+    let d = day
+    if d > month_days(y, m) {
+        d = d - month_days(y, m)
+        m = m + 1
+        if m > 12 { m = 1; y = y + 1 }
+    }
+    .Some("${pad(y, 4)}-${pad(m, 2)}-${pad(d, 2)} 00:00:00")
+}
+
+test "dates as Active Record casts them" {
+    assert ruby_date("2025-03-07") == .Some("2025-03-07 00:00:00")
+    assert ruby_date("2025-03-07 - 2025-03-08") == .Some("2025-03-07 00:00:00")
+    assert ruby_date("03/10/2024") == .Some("2024-10-03 00:00:00")
+    assert ruby_date("07/27/2024") == .None
+    assert ruby_date("1/11/25") == .Some("2001-11-25 00:00:00")
+    assert ruby_date("08.12.2024") == .Some("2024-12-08 00:00:00")
+    assert ruby_date("August 16 and 17 2024 ") == .None
+    assert ruby_date("December 8th, 2024") == .Some("2024-12-08 00:00:00")
+    assert ruby_date("Saturday, July 13th, 2024") == .Some("2024-07-13 00:00:00")
+    assert ruby_date("September 20/21") == .Some("2021-09-20 00:00:00")
+    assert ruby_date("Sunday, October 13") == .None
+    assert ruby_date("") == .None
+}

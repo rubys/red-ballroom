@@ -81,13 +81,16 @@ In a browser (headless Chrome), a judge enters a mark online, then another offli
 waits in the app, which says "Offline - score queued", until the connection returns and it is
 uploaded. Rails and this app behave the same, step for step.
 
-The judges' online pages, which don't need the app's JavaScript, are next. The heat list is done:
+The judges' online pages, which don't need the app's JavaScript, are next. The heat list and the
+heat page in the table style are done:
 
 | Route | In showcase |
 |---|---|
 | `GET /scores/:judge/heatlist` | `scores#heatlist`: the heats a judge scores, with links to each, grey once scored or not this judge's, red where couples aren't assigned |
 | `POST /scores/:judge/sort` | `scores#sort`: the judge's sort order, back number or level |
 | `POST /people/:id/show_assignments` | `people#show_assignments`: whether the judge's own couples come first, alone or in sort order |
+| `GET /scores/:judge/heat/:heat` | `scores#heat`: one heat's couples, by ballroom, with the judge's marks as radio buttons or checkboxes, feedback grids, comments, assignments and links to the previous and next heats |
+| `GET /scores/:judge/heat/:heat/:slot` | the same for one dance of a multi-dance heat, including semi-finals that call couples back |
 
 `bin/compare-pages` compares the heat list for every judge in every database, plain and in the
 emcee, recordings and cards styles. Of 766 databases, Rails can render 642, and all of them match:
@@ -95,6 +98,19 @@ emcee, recordings and cards styles. Of 766 databases, Rails can render 642, and 
 settings as the forms send them, for a judge, a person without a judges row and one who doesn't
 exist, and compares the redirects and the judges tables: all 50 events in a sample match, 784
 requests. In a browser the radio buttons submit themselves through Turbo, as in showcase.
+
+The heat page in the table style covers category scoring, multi-dance slots and semi-finals,
+judge assignments with each couple's back number coloured, and Rails' errors: where showcase fails
+(a heat missing from the judge's list, a fractional solo heat for a judge who reviews only even or
+odd solos), this app answers 500 too. Cards, finals ranked by dragging, solos and the emcee view
+answer 501 for now.
+
+The last full run of `bin/compare-pages`, heat lists plus heat pages for up to three judges (the
+first and last heats, a random dozen, fractional and multi-dance heats with each slot, and a heat
+past the end) found no differences: 708 databases, 22,427 responses, 1,741 of them 501. Rails
+refuses the other 58 because they predate columns in showcase's schema; 21 of those are empty.
+`bin/compare-json` over the same 708 also matches, 5,130 responses. In a browser, a mark clicked
+on a heat page is saved and `>>` goes to the next heat.
 
 Not yet: the heat list's QR code, which needs a QR encoder, and the warning showcase gives old
 browsers (status 426).
@@ -143,6 +159,11 @@ and the heat list, plain and with a search. It copies each database first.
 ```sh
 bin/compare ~/git/showcase/db/*.sqlite3
 ```
+
+Each Rails request is rolled back, since showing a final creates scores. A copy that lacks a table
+or column of showcase's `db/schema.rb` is refused, as showcase would migrate it first, and one that
+lacks only an index gets it, since `index_heats_on_number` changes the order SQLite returns rows in
+(`bin/schema-check.rb`).
 
 It ignores whitespace, the `<head>`, and counter-art URLs, which Active Storage signs. Everything
 else must match, including the order of heats that tie on back number: showcase sorts those by id,
@@ -197,3 +218,11 @@ to Blood Red, then put its commit back in `rev` and run `blood pkg lock`.
 - Changes are protected by the browser's `Sec-Fetch-Site` header, not form tokens.
 - Full URLs, in the heat list's QR code title and its redirects, always say `http://`; Rails uses
   the request's scheme.
+- Event dates are free text, read as Ruby's `Date._parse` reads them (`src/ruby_date.blood`;
+  `bin/date-oracle` checks every date in the databases against Active Record). One differs:
+  `15 & 16 June 2024`, where Ruby also finds an hour, 15. It only decides which scores were made
+  before the event.
+- Couples who tie on back number keep their order on the heat page. Ruby's `sort_by` does that for
+  up to 16 couples; past 16 its order is its quicksort's.
+- The heat page's CSRF meta tags are there for showcase's scripts, which read them; the token is
+  empty, since changes are checked by `Sec-Fetch-Site`.

@@ -1,0 +1,37 @@
+#!/usr/bin/env ruby
+# Writes src/ruby_date_tests.blood: every distinct event date in the databases given, with what
+# Active Record casts it to as a time (Date._parse, then Time.utc), for ruby_date to match.
+#
+#   bin/date-oracle ~/git/showcase/db/*.sqlite3
+#
+# Run it from showcase's bundle: (cd ~/git/showcase && bundle exec ruby ~/git/red-ballroom/bin/date-oracle ...)
+require 'active_model'
+require 'json'
+
+dates = ARGV.flat_map do |db|
+  IO.popen(['sqlite3', '-json', db, 'SELECT date FROM events'], err: File::NULL, &:read).then do |text|
+    text.strip.empty? ? [] : JSON.parse(text).map { |row| row['date'] }
+  end
+end.compact.uniq.sort
+
+# Dates ruby_date reads differently, and why. Each is listed in the tests as a comment.
+KNOWN = {
+  '15 & 16 June 2024' => "Date._parse's time grammar reads hour 15 from '15 &'; ruby_date has no time grammar",
+}
+
+type = ActiveModel::Type::DateTime.new
+quote = ->(s) { '"' + s.gsub('\\') { '\\\\' }.gsub('"') { '\\"' }.gsub('$') { '\\$' } + '"' }
+cases = dates.each_with_index.map do |date, i|
+  time = type.cast(date)
+  expected = time ? ".Some(#{quote[time.utc.strftime('%Y-%m-%d %H:%M:%S')]})" : '.None'
+  line = "test \"event date #{i + 1}\" { assert ruby_date(#{quote[date]}) == #{expected} }"
+  KNOWN[date] ? "// Not matched: #{KNOWN[date]}.\n// #{line}" : line
+end
+
+File.write(File.expand_path('../src/ruby_date_tests.blood', __dir__), <<~BLOOD)
+  /// Written by bin/date-oracle: every event date in the databases, as Active Record casts it.
+  namespace showcase
+
+  #{cases.join("\n")}
+BLOOD
+puts "#{dates.length} dates"

@@ -245,11 +245,14 @@ priv fn unique(ids: Vec<i64>) -> Vec<i64> {
 // ---- the action ---------------------------------------------------------------------------------
 
 /// A heat as this action sees it.
-priv struct Subject {
+pub struct Subject {
     heat: ListedHeat,
     entry: EntryRow,
     /// This judge has a score for it (an assignment, when judges are assigned).
     assigned: bool,
+    /// With category scoring, the student this row scores (0 for none), and whether they lead.
+    student: i64,
+    leads: bool,
 }
 
 pub fn heats_data(c: red.Context) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error, std.NotFound } {
@@ -296,77 +299,11 @@ pub fn heats_data(c: red.Context) -> http.Response needs { sql.Db, std.sys.Clock
             let h = scheduled[i].clone()
             let entry = match by_id(t.entries, h.entry_id, { e => e.id }) { .Some(k) => t.entries[k].clone(), .None => fail std.NotFound {} }
             let assigned = t.scores.any({ s => s.heat_id == .Some(h.id) && s.judge_id == judge.id })
-            subjects.push(Subject { heat: h, entry, assigned })
+            subjects.push(Subject { heat: h, entry, assigned, student: 0, leads: false })
             i = i + 1
         }
-        let mixed = show == "mixed"
-        subjects.sort_by { a, b =>
-            if !mixed {
-                let pa = if a.assigned { 0i64 } else { 1 }
-                let pb = if b.assigned { 0i64 } else { 1 }
-                let p = pa.cmp(pb)
-                if p != .Equal { return p }
-            }
-            let d = (a.heat.dance_id ?? 0).cmp(b.heat.dance_id ?? 0)
-            if d != .Equal { return d }
-            (a.heat.back ?? 0).cmp(b.heat.back ?? 0)
-        }
-
-        // `sort_and_group_subjects`: into ballrooms.
-        let setting = match dance_category(data, cats, subjects[0].heat) {
-            .Some(dc) => dc.1 ?? (event.ballrooms ?? 1),
-            .None => event.ballrooms ?? 1,
-        }
-        let rooms: Vec<(str, Vec<Subject>)> = []
-        if setting >= 3 && subjects.any({ s => blank(s.heat.ballroom) }) {
-            // Rotating ballrooms: as the agenda assigned them, in its order.
-            if full_agenda is .None {
-                let now = std.sys.Clock.wall().ns / 1_000_000_000
-                full_agenda = .Some(agenda(current_event()?, data, everything, now / 86_400, now))
-            }
-            let a = full_agenda ?? fail std.NotFound {}
-            for g in 0..everything.len() {
-                if std.f64.abs(everything[g][0].number) != number { continue }
-                for k in a.order[g] {
-                    let id = everything[g][k].id
-                    for s in subjects {
-                        if s.heat.id == id { add_to_room(mut rooms, a.rooms[g][k], s) }
-                    }
-                }
-                break
-            }
-            rooms.sort_by { x, y => x.0.cmp(y.0) }
-        } else if subjects.all({ s => (s.heat.category ?? "") == "Solo" }) {
-            rooms.push(("", subjects.clone()))
-        } else if subjects.all({ s => s.heat.ballroom is .Some }) {
-            // Stored ballrooms win, even where the category has only one.
-            for s in subjects { add_to_room(mut rooms, (s.heat.ballroom ?? "").clone(), s) }
-            rooms.sort_by { x, y => x.0.cmp(y.0) }
-        } else if setting == 1 {
-            rooms.push(("", subjects.clone()))
-        } else if setting == 2 {
-            rooms.push(("A", subjects.filter({ s => (s.heat.lead_type ?? "") != "Student" })))
-            rooms.push(("B", subjects.filter({ s => (s.heat.lead_type ?? "") == "Student" })))
-        } else {
-            rooms.push(("", subjects.clone()))
-        }
-        for r in rooms {
-            let room = r.1.clone()
-            if sort_order == "level" {
-                room.sort_by { a, b =>
-                    let pa = if !mixed && a.assigned { 0i64 } else { 1 }
-                    let pb = if !mixed && b.assigned { 0i64 } else { 1 }
-                    let p = pa.cmp(pb)
-                    if p != .Equal { return p }
-                    let l = (a.entry.level_id ?? 0).cmp(b.entry.level_id ?? 0)
-                    if l != .Equal { return l }
-                    let g = (a.entry.age_id ?? 0).cmp(b.entry.age_id ?? 0)
-                    if g != .Equal { return g }
-                    (a.heat.back ?? 0).cmp(b.heat.back ?? 0)
-                }
-            }
-            for s in room { ordered.push(s.clone()) }
-        }
+        let grouped = group_subjects(event.ballrooms, data, cats, subjects, sort_order, show == "mixed", everything, mut full_agenda)?
+        for r in grouped.1 { for x in r.1 { ordered.push(x.clone()) } }
     }
 
     let w = std.json.Writer.new()
@@ -384,6 +321,83 @@ pub fn heats_data(c: red.Context) -> http.Response needs { sql.Db, std.sys.Clock
     w.value(version)
     w.end_object()
     http.Response.text(200, w.finish()).with_content_type("application/json; charset=utf-8")
+}
+
+/// `sort_and_group_subjects`: one heat number's heats in the order a judge sees them, by
+/// ballroom, and the ballrooms setting in effect (the first heat's category's, or the event's).
+/// `mixed` leaves a judge's own couples where they fall rather than first. Rotating ballrooms
+/// need the whole agenda, computed once into `full_agenda` from `everything` (`heat_groups`).
+pub fn group_subjects(ballrooms: Option<i64>, data: AgendaData, cats: Vec<Cat>, move subjects: Vec<Subject>, sort_order: str, mixed: bool, everything: Vec<Vec<ListedHeat>>, mut full_agenda: Option<Agenda>) -> (i64, Vec<(str, Vec<Subject>)>) needs { sql.Db, std.sys.Clock } fails { sql.Error, std.NotFound } {
+    let number = subjects[0].heat.number
+    subjects.sort_by { a, b =>
+        if !mixed {
+            let pa = if a.assigned { 0i64 } else { 1 }
+            let pb = if b.assigned { 0i64 } else { 1 }
+            let p = pa.cmp(pb)
+            if p != .Equal { return p }
+        }
+        let d = (a.heat.dance_id ?? 0).cmp(b.heat.dance_id ?? 0)
+        if d != .Equal { return d }
+        (a.heat.back ?? 0).cmp(b.heat.back ?? 0)
+    }
+
+    // `sort_and_group_subjects`: into ballrooms.
+    let setting = match dance_category(data, cats, subjects[0].heat) {
+        .Some(dc) => dc.1 ?? (ballrooms ?? 1),
+        .None => ballrooms ?? 1,
+    }
+    let rooms: Vec<(str, Vec<Subject>)> = []
+    if setting >= 3 && subjects.any({ s => blank(s.heat.ballroom) }) {
+        // Rotating ballrooms: as the agenda assigned them, in its order.
+        if full_agenda is .None {
+            let now = std.sys.Clock.wall().ns / 1_000_000_000
+            full_agenda = .Some(agenda(current_event()?, data, everything, now / 86_400, now))
+        }
+        let a = full_agenda ?? fail std.NotFound {}
+        for g in 0..everything.len() {
+            if std.f64.abs(everything[g][0].number) != number { continue }
+            for k in a.order[g] {
+                let id = everything[g][k].id
+                for s in subjects {
+                    if s.heat.id == id { add_to_room(mut rooms, a.rooms[g][k], s) }
+                }
+            }
+            break
+        }
+        rooms.sort_by { x, y => x.0.cmp(y.0) }
+    } else if subjects.all({ s => (s.heat.category ?? "") == "Solo" }) {
+        rooms.push(("", subjects.clone()))
+    } else if subjects.all({ s => s.heat.ballroom is .Some }) {
+        // Stored ballrooms win, even where the category has only one.
+        for s in subjects { add_to_room(mut rooms, (s.heat.ballroom ?? "").clone(), s) }
+        rooms.sort_by { x, y => x.0.cmp(y.0) }
+    } else if setting == 1 {
+        rooms.push(("", subjects.clone()))
+    } else if setting == 2 {
+        rooms.push(("A", subjects.filter({ s => (s.heat.lead_type ?? "") != "Student" })))
+        rooms.push(("B", subjects.filter({ s => (s.heat.lead_type ?? "") == "Student" })))
+    } else {
+        rooms.push(("", subjects.clone()))
+    }
+    let sorted: Vec<(str, Vec<Subject>)> = []
+    for r in rooms {
+        let room = r.1.clone()
+        if sort_order == "level" {
+            room.sort_by { a, b =>
+                let pa = if !mixed && a.assigned { 0i64 } else { 1 }
+                let pb = if !mixed && b.assigned { 0i64 } else { 1 }
+                let p = pa.cmp(pb)
+                if p != .Equal { return p }
+                let l = (a.entry.level_id ?? 0).cmp(b.entry.level_id ?? 0)
+                if l != .Equal { return l }
+                let g = (a.entry.age_id ?? 0).cmp(b.entry.age_id ?? 0)
+                if g != .Equal { return g }
+                (a.heat.back ?? 0).cmp(b.heat.back ?? 0)
+            }
+        }
+        sorted.push((r.0.clone(), room))
+    }
+    (setting, sorted)
 }
 
 priv fn add_to_room(mut rooms: Vec<(str, Vec<Subject>)>, room: str, s: Subject) {
@@ -819,10 +833,12 @@ priv fn write_lists(mut w: std.json.Writer, t: Tables, data: AgendaData, event: 
         let ids = if event.student_judge_assignments ?? false { categories.filter({ c => c.use_category_scoring ?? false }).map({ c => c.id }) } else { [] }
         let query = if ids.len() > 0 {
             let list = std.text.join(ids.map({ n => "$n" }), ", ")
-            "SELECT DISTINCT heats.number FROM heats LEFT OUTER JOIN scores ON scores.heat_id = heats.id INNER JOIN dances ON dances.id = heats.dance_id WHERE heats.category IN ('Open', 'Closed') AND scores.id IS NULL AND NOT (dances.closed_category_id IN ($list))"
+            "SELECT DISTINCT heats.number FROM heats LEFT OUTER JOIN scores ON scores.heat_id = heats.id INNER JOIN dances ON dances.id = heats.dance_id WHERE heats.category IN ('Open', 'Closed') AND scores.id IS NULL AND NOT (dances.closed_category_id IN ($list)) ORDER BY heats.number"
         } else {
-            "SELECT DISTINCT heats.number FROM heats LEFT OUTER JOIN scores ON scores.heat_id = heats.id WHERE heats.category IN ('Open', 'Closed') AND scores.id IS NULL"
+            "SELECT DISTINCT heats.number FROM heats LEFT OUTER JOIN scores ON scores.heat_id = heats.id WHERE heats.category IN ('Open', 'Closed') AND scores.id IS NULL ORDER BY heats.number"
         }
+        // Rails asks without an order, and SQLite answers in the order of the index on
+        // heats.number, which every database now has.
         for n in sql.query_as<Number>(query, [])? { if n.number is .Some(x) && x > 0.0 { w.f64(x) } }
     }
     w.end_array()

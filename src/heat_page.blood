@@ -1,0 +1,548 @@
+/// `GET /scores/:judge/heat/:heat[/:slot]`, `scores#heat`: one heat as a judge scores it, with
+/// links to the heats before and after.
+///
+/// The queries fill a [[HeatPage]]; [[heat_view]] draws it and reads nothing else. Heats drawn
+/// by `_table_heat` are here; solos, finals and the cards and emcee styles answer 501 for now.
+namespace showcase
+
+// ---- what the page shows ------------------------------------------------------------------------
+
+pub struct HeatPage {
+    pub judge: i64,
+    pub judge_name: str,
+    pub judge_present: bool,
+    /// `@number`, as the URL had it: `12` or `12.5`.
+    pub number: str,
+    /// The first heat's id, which the heat list scrolls to.
+    pub heat_id: i64,
+    pub dance: str,
+    pub combo: Option<str>,
+    /// With assignments shown mixed in: links to each couple's back number, as HTML.
+    pub judge_backs: Option<str>,
+    /// `Dance 1 of 3:` and the dances in this slot, for a multi-dance heat.
+    pub slot_display: Option<str>,
+    pub multi_names: Option<str>,
+    pub callbacks: Option<i64>,
+    pub slot: Option<i64>,
+    pub feedback_errors: Vec<str>,
+    /// HTML.
+    pub scoring_instructions: str,
+    pub navigation_instructions: str,
+    pub prev: Option<str>,
+    pub next: Option<str>,
+    /// Judges are assigned couples: the footer has the present box and the table rings a
+    /// judge's own couples.
+    pub assign_judges: bool,
+    pub lead_follow: bool,
+    pub ballroom_column: bool,
+    /// `@scoring`: `1`, `G`, `#`, `+`, `&`, `@` or none.
+    pub scoring: str,
+    /// The marks a couple can get, and `""` for none, as the score columns.
+    pub scores: Vec<str>,
+    pub judge_comments: bool,
+    pub sort: str,
+    pub show: str,
+    pub rooms: Vec<(str, Vec<HeatRow>)>,
+    pub feedbacks: Vec<FeedbackRow>,
+}
+
+/// A couple, or with category scoring one student of a couple.
+pub struct HeatRow {
+    pub heat_id: i64,
+    pub row_id: str,
+    pub student: Option<i64>,
+    pub dance_id: i64,
+    pub back: Option<i64>,
+    pub assign: bool,
+    pub first_name: str,
+    pub second_name: str,
+    /// `Open - ` when open and closed heats are listed together.
+    pub category_prefix: str,
+    /// `Pro`, or the subject's category and level, such as `L - B1`; a change of it starts a new
+    /// group when sorting by level.
+    pub subcat: str,
+    pub studio: str,
+    pub result: str,
+    /// `data-value`s of the feedback rows.
+    pub value: str,
+    pub good: str,
+    pub bad: str,
+    /// The marks the fixed feedback grids show. Rails keys category scores by student but looks
+    /// these up by heat id, so they're the marks of a student whose person id is the heat's.
+    pub good_by_heat: str,
+    pub bad_by_heat: str,
+    pub comment: str,
+}
+
+// ---- rows ---------------------------------------------------------------------------------------
+
+@derive(sql.Row, Eq, Show)
+priv struct HeatJudge {
+    name: Option<str>,
+    row_id: Option<i64>,
+    sort: Option<str>,
+    show: Option<str>,
+    review: Option<str>,
+    present: Option<bool>,
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct MultiChild { parent_id: i64, dance_id: i64, slot: Option<i64> }
+
+@derive(sql.Row, Eq, Show)
+priv struct EventDate { date: Option<str> }
+
+@derive(sql.Row, Eq, Show)
+priv struct UseCategoryScoring { use_category_scoring: Option<bool> }
+
+// ---- helpers ------------------------------------------------------------------------------------
+
+priv fn dance_of(data: AgendaData, id: Option<i64>) -> Option<DanceRow> {
+    match find_dance(data.dances, id ?? 0) { .Some(i) => .Some(data.dances[i].clone()), .None => .None }
+}
+
+/// `Dance#uses_scrutineering?`: semi-finals for the dance, or for a multi-dance it's part of.
+priv fn uses_scrutineering(data: AgendaData, multis: Vec<MultiChild>, dance: i64) -> bool {
+    if (dance_of(data, .Some(dance)) ?? return false).semi_finals ?? false { return true }
+    for m in multis {
+        if m.dance_id == dance && (match dance_of(data, .Some(m.parent_id)) { .Some(p) => p.semi_finals ?? false, .None => false }) { return true }
+    }
+    false
+}
+
+/// `dance.multi_dances.first&.parent || dance`: the heat length that counts for a dance.
+priv fn parent_heat_length(data: AgendaData, multis: Vec<MultiChild>, dance: i64) -> Option<i64> {
+    for m in multis {
+        if m.dance_id == dance {
+            // A missing parent falls back to the dance itself.
+            if dance_of(data, .Some(m.parent_id)) is .Some(p) { return p.heat_length }
+            break
+        }
+    }
+    match dance_of(data, .Some(dance)) { .Some(d) => d.heat_length, .None => .None }
+}
+
+/// `get_scores_for_type`.
+priv fn score_options(kind: Option<str>) -> Vec<str> {
+    let k = kind ?? ""
+    if k == "G" { return ["GH", "G", "S", "B"] }
+    if k == "#" || k == "+" || k == "&" || k == "@" { return [] }
+    ["1", "2", "3", "F"]
+}
+
+/// `String#sub(/^\w+ /, '')`.
+priv fn drop_word(s: str) -> str {
+    let i = 0u64
+    while i < std.text.len(s) {
+        let b = std.text.byte(s, i)
+        if (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 { i = i + 1 } else { break }
+    }
+    if i > 0 && i < std.text.len(s) && std.text.byte(s, i) == 32u8 { s[i + 1..std.text.len(s)].clone() } else { s.clone() }
+}
+
+test "the first word goes, with its space" {
+    assert drop_word("Closed Waltz") == "Waltz"
+    assert drop_word("Waltz") == "Waltz"
+    assert drop_word(" Waltz") == " Waltz"
+}
+
+/// A heat number as Ruby's `to_f` reads it.
+priv fn to_f(s: str) -> f64 {
+    let parts = s.split(".")
+    let whole = leading_integer(parts[0])
+    if parts.len() < 2 { return whole.to_f64() }
+    let digits = ""
+    for i in 0..std.text.len(parts[1]) {
+        let b = std.text.byte(parts[1], i)
+        if b >= 48u8 && b <= 57u8 { std.text.push_byte(mut digits, b) } else { break }
+    }
+    if digits == "" { return whole.to_f64() }
+    let scale: f64 = 1.0
+    for _ in 0..std.text.len(digits) { scale = scale * 10.0 }
+    whole.to_f64() + (std.num.parse_i64(digits) ?? 0).to_f64() / scale
+}
+
+test "heat numbers from the URL" {
+    assert to_f("12") == 12.0
+    assert to_f("12.5") == 12.5
+    assert to_f("12.") == 12.0
+    assert to_f("101.25") == 101.25
+}
+
+priv fn heat_path(s: Settings, judge: i64, number: str, slot: Option<i64>, style: Option<str>) -> str {
+    let at = match slot { .Some(n) => "/$n", .None => "" }
+    "${s.base}/scores/$judge/heat/$number$at${query_string([("style", style.clone())])}"
+}
+
+priv fn opt(s: Option<str>) -> str { (s ?? "").clone() }
+
+// ---- the action ---------------------------------------------------------------------------------
+
+pub fn heat_page(c: red.Context, s: Settings, with_slot: bool) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error, std.NotFound } {
+    let back = if with_slot { 1u64 } else { 0 }
+    let judge = leading_integer(c.segment(back + 1))
+    if sql.query_as<NewId>("SELECT id FROM people WHERE id = ?", [sql.int(judge)])?.len() == 0 { fail std.NotFound {} }
+    let j = sql.query_one<HeatJudge>("""
+        SELECT people.name, judges.id AS row_id, judges.sort, judges.show_assignments AS show,
+          judges.review_solos AS review, judges.present
+        FROM people LEFT JOIN judges ON judges.id = (SELECT min(id) FROM judges WHERE person_id = people.id)
+        WHERE people.id = ?
+        """, [sql.int(judge)])?
+    let event = sql.query_opt<EventInfo>("""
+        SELECT id, name, open_scoring, closed_scoring, multi_scoring, solo_scoring, heat_range_cat,
+          assign_judges, backnums, track_ages, ballrooms, column_order, judge_comments, pro_am,
+          student_judge_assignments
+        FROM events LIMIT 1
+        """, [])? ?? fail std.NotFound {}
+    let n = to_f(c.segment(back))
+    let number = heat_number(n)
+    let slot: Option<i64> = if with_slot { .Some(leading_integer(c.segment(0))) } else { .None }
+    let style_param: Option<str> = if c.query("style") != "" { .Some(c.query("style")) } else { .None }
+    let style = style_param ?? "radio"
+
+    let listed = listed_heats()?
+    let heats = listed.filter({ h => h.number == n })
+    if heats.len() == 0 {
+        return http.Response.text(404, "Heat $number not found")
+    }
+    if style != "radio" { return not_yet("the $style style") }
+    let heat = heats[0].clone()
+    let category_name = heat.category ?? ""
+    if category_name == "Solo" { return not_yet("solos") }
+    if category_name == "Multi" && slot is .None { slot = .Some(1) }
+
+    let t = tables()?
+    let data = agenda_data()?
+    let cats = all_cats(data)
+    let multis = sql.query_as<MultiChild>("SELECT parent_id, dance_id, slot FROM multis ORDER BY id", [])?
+    let combine = event.heat_range_cat == .Some(1)
+    let judge_count = sql.query_one<Count>("SELECT count(*) AS n FROM people WHERE type = 'Judge'", [])?.n
+    let category = if category_name == "Closed" && (event.closed_scoring ?? "") == "=" { "Open" } else { category_name.clone() }
+    let dance_id = heat.dance_id ?? 0
+    let dance = dance_of(data, heat.dance_id) ?? fail std.NotFound {}
+
+    // Scrutineering: a multi-dance whose splits all dance in this heat.
+    let callbacks: Option<i64> = .None
+    let scrutineering = uses_scrutineering(data, multis, dance_id)
+    if category_name == "Multi" && scrutineering {
+        let ids = unique(heats.map({ h => h.dance_id ?? 0 }))
+        let complete = true
+        for d in ids {
+            let numbers = unique(listed.filter({ h => h.dance_id == .Some(d) && h.number > 0.0 }).map({ h => (h.number * 1000.0).to_i64() }))
+            if !(numbers.len() == 1 && numbers[0] == (n * 1000.0).to_i64()) { complete = false }
+        }
+        if complete {
+            let heat_length = parent_heat_length(data, multis, dance_id) ?? 0
+            if heat_length > 0 && slot is .None { slot = .Some(1) }
+            let largest = 0u64
+            for d in ids { let k = heats.filter({ h => h.dance_id == .Some(d) }).len(); if k > largest { largest = k } }
+            if (slot ?? 0) > heat_length || largest <= 8 { return not_yet("finals") }
+            callbacks = .Some(6)
+        }
+    }
+
+    // The heading.
+    let one_dance = unique(heats.map({ h => h.dance_id ?? 0 })).len() == 1
+    let dance_text = if one_dance {
+        "$category_name ${opt(heat.dance)}"
+    } else {
+        "$category_name ${match dance_cat(data, cats, heat) { .Some(x) => x.name.clone(), .None => "" }}"
+    }
+    let scores = score_options(scoring_for(event, category))
+    if combine && (category == "Open" || category == "Closed") {
+        dance_text = drop_word(dance_text)
+        if category == "Open" { scores = score_options(event.closed_scoring) }
+    }
+
+    // Category scoring: one row for each student, scored for the category rather than the heat.
+    let category_scoring = false
+    let category_id = 0i64
+    if event.student_judge_assignments ?? false {
+        if dance_cat(data, cats, heat) is .Some(x) {
+            // `CatExtension` has no `use_category_scoring`: Rails fails.
+            if x.extension { return http.Response.text(500, "undefined method 'use_category_scoring' for CatExtension") }
+            category_scoring = sql.query_one<UseCategoryScoring>("SELECT use_category_scoring FROM categories WHERE id = ?", [sql.int(x.id)])?.use_category_scoring ?? false
+            category_id = x.id
+        }
+    }
+
+    let my_scores = t.scores.filter({ r => r.judge_id == judge })
+    let subjects: Vec<Subject> = []
+    for h in heats {
+        let entry = match by_id(t.entries, h.entry_id, { e => e.id }) { .Some(k) => t.entries[k].clone(), .None => fail std.NotFound {} }
+        let assigned = my_scores.any({ r => r.heat_id == .Some(h.id) })
+        if category_scoring {
+            if (h.lead_type ?? "") == "Student" { subjects.push(Subject { heat: h.clone(), entry: entry.clone(), assigned, student: h.lead_id, leads: true }) }
+            if (h.follow_type ?? "") == "Student" { subjects.push(Subject { heat: h.clone(), entry: entry.clone(), assigned, student: h.follow_id, leads: false }) }
+        } else {
+            subjects.push(Subject { heat: h.clone(), entry, assigned, student: 0, leads: false })
+        }
+    }
+
+    let scoring = opt(scoring_for(event, category_name))
+    let feedback_kind = !(scoring == "1" || scoring == "G" || scoring == "#" || scoring == "S")
+    let has_row = j.row_id is .Some
+    let sort = if has_row { (j.sort ?? "back").clone() } else { "back" }
+    let show_setting = if has_row { (j.show ?? "first").clone() } else { "first" }
+    let show = if (event.assign_judges ?? 0) > 0 && show_setting != "mixed" && judge_count > 1 { show_setting.clone() } else { "mixed" }
+
+    let full_agenda: Option<Agenda> = .None
+    let grouped = group_subjects(event.ballrooms, data, cats, subjects, sort, show == "mixed", heat_groups(listed), mut full_agenda)?
+    if scores.len() > 0 { scores.push("") }
+
+    let students: Vec<i64> = []
+    for r in grouped.1 { for x in r.1 { students.push(x.student) } }
+
+    let rooms: Vec<(str, Vec<HeatRow>)> = []
+    for r in grouped.1 {
+        let rows: Vec<HeatRow> = []
+        for x in r.1 {
+            let h = x.heat.clone()
+            let lead = display_name(h.lead_name ?? "")
+            let follow = display_name(h.follow_name ?? "")
+            let column_order = event.column_order == .Some(1)
+            let lead_first = if column_order { true } else if category_scoring { x.leads } else { (h.lead_type ?? "") == "Student" }
+            let pro_entry = pro(data, h)
+            let subcat = if pro_entry { "Pro" } else { "${subject_class(t, event, x.entry, false, false)} - ${level_initials(t, x.entry.level_id)}" }
+            let subject = if category_scoring { x.student } else { entry_subject(t, x.entry) }
+            let studio = match person(t, subject) { .Some(p) => name_of(t.studios, p.studio_id), .None => "" }
+            let row = if category_scoring {
+                let cs = category_score(my_scores, category_id, x.student)
+                let good: Option<str> = match cs { .Some(r) => r.good.clone(), .None => Option.None }
+                let by_heat = category_score(my_scores, category_id, h.id)
+                HeatRow {
+                    heat_id: h.id, row_id: "heat_${h.id}_student_${x.student}", student: .Some(x.student),
+                    dance_id: h.dance_id ?? 0, back: h.back,
+                    assign: if (event.assign_judges ?? 0) > 0 && judge_count > 1 { cs is .Some } else { true },
+                    first_name: if lead_first { lead.clone() } else { follow.clone() },
+                    second_name: if lead_first { follow.clone() } else { lead.clone() },
+                    category_prefix: "", subcat, studio,
+                    result: opt(good.clone()),
+                    value: "",
+                    good: if feedback_kind { opt(good) } else { "" },
+                    bad: if feedback_kind { match cs { .Some(r) => opt(r.bad), .None => "" } } else { "" },
+                    good_by_heat: if feedback_kind && students.contains(h.id) { match by_heat.clone() { .Some(r) => opt(r.good), .None => "" } } else { "" },
+                    bad_by_heat: if feedback_kind && students.contains(h.id) { match by_heat { .Some(r) => opt(r.bad), .None => "" } } else { "" },
+                    comment: "",
+                }
+            } else {
+                // `Score.where(judge:, heat:, slot:)`, the last with a value.
+                let result = ""
+                let good = ""
+                let bad = ""
+                let value = ""
+                for sc in my_scores {
+                    if sc.heat_id != .Some(h.id) || sc.slot != slot { continue }
+                    if sc.value is .Some(v) { result = v.clone() }
+                    if feedback_kind { good = opt(sc.good); bad = opt(sc.bad); value = opt(sc.value) }
+                }
+                HeatRow {
+                    heat_id: h.id, row_id: "heat_${h.id}", student: .None,
+                    dance_id: h.dance_id ?? 0, back: h.back, assign: x.assigned,
+                    first_name: if lead_first { lead.clone() } else { follow.clone() },
+                    second_name: if lead_first { follow.clone() } else { lead.clone() },
+                    category_prefix: "", subcat, studio, result, value, good: good.clone(), bad: bad.clone(), good_by_heat: good, bad_by_heat: bad, comment: "",
+                }
+            }
+            // The assignment ring only means something when judges are assigned.
+            if !((event.assign_judges ?? 0) > 0 && judge_count > 1) { row.assign = true }
+            if combine && (opt(h.category) == "Open" || opt(h.category) == "Closed") { row.category_prefix = "${opt(h.category)} - " }
+            // `Score.where(judge:, heat:)`: comments from any slot, the last one winning.
+            for sc in my_scores { if sc.heat_id == .Some(h.id) { row.comment = opt(sc.comments) } }
+            rows.push(row)
+        }
+        rooms.push((r.0.clone(), rows))
+    }
+
+    // Navigation: the heat list's heats, less the solos this judge doesn't review.
+    let review = if c.query("solos") != "" { c.query("solos") } else { match j.review { .Some(r) => r.lower(), .None => "" } }
+    let numbered: Vec<ListedHeat> = []
+    for h in listed {
+        if h.number < 1.0 { continue }
+        if numbered.len() > 0 && numbered[numbered.len() - 1].number == h.number { continue }
+        let solo = (h.category ?? "") == "Solo"
+        // Heat#number is an Integer when whole; Rails asks a fractional one, a Float, `odd?` or
+        // `even?`, which Float doesn't answer.
+        if solo && (review == "even" || review == "odd") && h.number != h.number.floor() {
+            return http.Response.text(500, "Float has no odd? or even?")
+        }
+        let odd = h.number.to_i64() % 2 != 0
+        if solo && (review == "none" || (review == "even" && odd) || (review == "odd" && !odd)) { continue }
+        numbered.push(h.clone())
+    }
+    let index = 0u64
+    let found = false
+    for i in 0..numbered.len() { if numbered[i].number == n { index = i; found = true; break } }
+    // Rails fails on `index + 1` with no index.
+    if !found { return http.Response.text(500, "heat $number isn't in the judge's list") }
+    let heat_length = if category_name == "Multi" { parent_heat_length(data, multis, dance_id) ?? 0 } else { 0 }
+    let max_slots = if scrutineering { heat_length * 2 } else { heat_length }
+    let next: Option<str> = if heat_length > 0 && (slot ?? 0) < max_slots {
+        .Some(heat_path(s, judge, number, .Some((slot ?? 0) + 1), style_param.clone()))
+    } else if index + 1 < numbered.len() {
+        let x = numbered[index + 1].clone()
+        let multi_slot = (x.category ?? "") == "Multi" && parent_heat_length(data, multis, x.dance_id ?? 0) is .Some
+        .Some(heat_path(s, judge, heat_number(x.number), if multi_slot { .Some(1) } else { .None }, style_param.clone()))
+    } else { .None }
+    let prev: Option<str> = if heat_length > 0 && (slot ?? 0) > 1 {
+        .Some(heat_path(s, judge, number, .Some((slot ?? 2) - 1), style_param.clone()))
+    } else if index > 0 {
+        let x = numbered[index - 1].clone()
+        let multi_slot: Option<i64> = if (x.category ?? "") == "Multi" {
+            match parent_heat_length(data, multis, x.dance_id ?? 0) {
+                .Some(hl) => {
+                    let count = listed.filter({ h => h.number == x.number }).len()
+                    .Some(if uses_scrutineering(data, multis, x.dance_id ?? 0) && count > 8 { hl * 2 } else { hl })
+                }
+                .None => .None,
+            }
+        } else { .None }
+        .Some(heat_path(s, judge, heat_number(x.number), multi_slot, style_param.clone()))
+    } else { .None }
+
+    // With assignments mixed in: each couple's back number, red if no judge has them, grey if
+    // scored before the event.
+    let judge_backs: Option<str> = if (event.assign_judges ?? 0) > 0 && show == "mixed" {
+        let date = sql.query_one<EventDate>("SELECT date FROM events LIMIT 1", [])?.date ?? ""
+        // Rails casts the date as the column's type: one it can't read leaves no heat early.
+        let cutoff = ruby_date(date)
+        // In the order SQLite gives them: the judge's in the order of their scores (it searches
+        // index_scores_on_judge_id), the others in heat order.
+        let mine: Vec<ListedHeat> = []
+        for r in t.scores {
+            if r.judge_id != judge { continue }
+            for h in heats {
+                if r.heat_id == .Some(h.id) && !mine.any({ x => x.id == h.id }) { mine.push(h.clone()) }
+            }
+        }
+        let early: Vec<ListedHeat> = []
+        let unassigned: Vec<ListedHeat> = []
+        for h in heats {
+            let any = t.scores.filter({ r => r.heat_id == .Some(h.id) })
+            if any.len() == 0 { unassigned.push(h.clone()); continue }
+            match cutoff.clone() {
+                .Some(c) => { if any.any({ r => opt(r.updated_at) < c }) { early.push(h.clone()) } }
+                .None => {}
+            }
+        }
+        let listed_backs: Vec<ListedHeat> = []
+        for group in [mine, early.clone(), unassigned.clone()] {
+            for h in group { if !listed_backs.any({ x => x.id == h.id }) { listed_backs.push(h.clone()) } }
+        }
+        // Ruby's sort_by keeps ties in order up to 16 heats; past that its quicksort may not.
+        listed_backs.sort_by { a, b =>
+            match (a.back, b.back) {
+                (.Some(x), .Some(y)) => x.cmp(y),
+                (.Some(_), .None) => .Less,
+                (.None, .Some(_)) => .Greater,
+                (.None, .None) => .Equal,
+            }
+        }
+        let links: Vec<str> = []
+        for h in listed_backs {
+            let color = if unassigned.any({ x => x.id == h.id }) { "text-red-400" } else if early.any({ x => x.id == h.id }) { "text-gray-400" } else { "text-black" }
+            let b = match h.back { .Some(v) => "$v", .None => "" }
+            links.push("<a href='#heat_${h.id}' class='$color'>$b</a>")
+        }
+        .Some(std.text.join(links, " "))
+    } else { .None }
+
+    // Multi-dance slots.
+    let slot_text = match slot { .Some(v) => "$v", .None => "" }
+    let slot_display: Option<str> = match dance.heat_length {
+        .Some(hl) => .Some(if dance.semi_finals ?? false { "Semi-final $slot_text of $hl:" } else { "Dance $slot_text of $hl:" }),
+        .None => .None,
+    }
+    let multi_names: Option<str> = if slot is .Some(sv) {
+        // `multi_children.group_by(&:slot)`, keys in the order they first appear.
+        let children = multis.filter({ m => m.parent_id == dance_id })
+        let keys: Vec<Option<i64>> = []
+        for m in children { if !keys.any({ k => k == m.slot }) { keys.push(m.slot) } }
+        let last: Option<Vec<MultiChild>> = if keys.len() > 0 { .Some(children.filter({ m => m.slot == keys[keys.len() - 1] })) } else { .None }
+        let last_length: Option<i64> = match last { .Some(l) => Option.Some(l.len().to_i64()), .None => Option.None }
+        if keys.len() > 1 && keys.any({ k => k == .Some(sv) }) {
+            .Some(std.text.join(dance_names(data, children.filter({ m => m.slot == .Some(sv) })), " / "))
+        } else if last_length == dance.heat_length {
+            match last {
+                .Some(l) => {
+                    let names = dance_names(data, l)
+                    let hl = dance.heat_length ?? 1
+                    let k = ((sv - 1) % hl + hl) % hl
+                    if k.to_u64() < names.len() { .Some(names[k.to_u64()].clone()) } else { .None }
+                }
+                .None => .None,
+            }
+        } else if last is .Some(l) {
+            .Some(std.text.join(dance_names(data, l), " / "))
+        } else if dance.heat_length is .Some {
+            .Some("DJ's choice")
+        } else { .None }
+    } else { .None }
+
+    let heat_scoring = opt(scoring_for(event, category_name))
+    let scoring_instructions = if heat_scoring == "#" {
+        "Enter scores in the right most column.  Tab to move to the next entry."
+    } else if heat_scoring == "+" {
+        "Buttons on the left are used to indicated areas where the couple did well and will show up as <span class=\"good mx-0\"><span class=\"open-fb selected px-2 mx-0\">green</span></span> when selected.</li>\n<li>Buttons on the right are used to indicate areas where the couple need improvement and will show up as <span class=\"bad mx-0\"><span class=\"open-fb selected px-2 mx-0\">red</span></span> when selected."
+    } else {
+        "Click on the <em>radio</em> buttons on the right to score a couple.  The last column, with a dash (<code>-</code>), means the couple hasn't been scored / didn't participate."
+    }
+    let suffix = if heat_scoring == "#" { " when not entering scores" } else { "" }
+
+    let feedbacks = sql.query_as<FeedbackRow>("SELECT id, value, abbr, \"order\" AS position FROM feedbacks ORDER BY id", [])?
+    let page = HeatPage {
+        judge, judge_name: display_name(j.name ?? ""), judge_present: if has_row { j.present ?? false } else { true },
+        number: number.clone(), heat_id: heat.id, dance: dance_text, combo: heat.combo_dance.clone(),
+        judge_backs, slot_display, multi_names, callbacks, slot,
+        feedback_errors: feedback_errors(feedbacks),
+        scoring_instructions,
+        navigation_instructions: "Clicking on the arrows at the bottom corners will advance you to the next or previous heats. Left and right arrows on the keyboard may also be used$suffix. Swiping left and right on mobile devices and tablets also work.",
+        prev, next,
+        assign_judges: (event.assign_judges ?? 0) > 0 && judge_count > 1,
+        lead_follow: event.column_order == .Some(1),
+        ballroom_column: grouped.0 > 1,
+        scoring, scores, judge_comments: event.judge_comments ?? false, sort, show,
+        rooms, feedbacks,
+    }
+    http.Response.html(200, heat_view(s, page))
+}
+
+/// `index_by(&:person_id)`: the last of a student's category scores.
+priv fn category_score(scores: Vec<ScoreRow>, category: i64, student: i64) -> Option<ScoreRow> {
+    let found: Option<ScoreRow> = .None
+    for r in scores { if r.heat_id == .Some(-category) && r.person_id == .Some(student) { found = .Some(r.clone()) } }
+    found
+}
+
+/// A slot's dances' names, in dance order.
+priv fn dance_names(data: AgendaData, group: Vec<MultiChild>) -> Vec<str> {
+    let sorted = group.clone()
+    sorted.sort_by { a, b => position_of(data, a.dance_id).cmp(position_of(data, b.dance_id)) }
+    sorted.map({ m => match dance_of(data, .Some(m.dance_id)) { .Some(d) => opt(d.name), .None => "" } })
+}
+
+priv fn position_of(data: AgendaData, dance: i64) -> i64 {
+    match dance_of(data, .Some(dance)) { .Some(d) => d.position ?? 0, .None => 0 }
+}
+
+/// `validate_feedbacks`.
+priv fn feedback_errors(feedbacks: Vec<FeedbackRow>) -> Vec<str> {
+    let errors: Vec<str> = []
+    let seen: Vec<(str, str)> = []
+    for f in feedbacks {
+        let value = opt(f.value)
+        if blank(f.abbr) { errors.push("Feedback \"$value\" has an empty abbreviation"); continue }
+        let abbr = opt(f.abbr)
+        let earlier: Option<str> = .None
+        for x in seen { if x.0 == abbr { earlier = .Some(x.1.clone()) } }
+        match earlier {
+            .Some(other) => errors.push("Duplicate abbreviation \"$abbr\" used by both \"$other\" and \"$value\""),
+            .None => seen.push((abbr, value)),
+        }
+    }
+    errors
+}
+
+priv fn not_yet(what: str) -> http.Response {
+    http.Response.text(501, "Not yet: $what")
+}

@@ -14,8 +14,14 @@ ENV['RAILS_APP_DB'] = File.basename(database, '.sqlite3')
 ENV['RAILS_STORAGE'] ||= File.join(showcase, 'storage')
 Dir.chdir(showcase)
 require File.expand_path('config/environment', showcase)
+# Rails reads users from the index database beside the event's when it knows the event's owner;
+# without one there, SQLite would make an empty one and every page would fail.
+index = File.join(ENV['RAILS_DB_VOLUME'], 'index.sqlite3')
+FileUtils.cp(File.join(showcase, 'db/index.sqlite3'), index) unless File.exist?(index)
 ActiveRecord::Base.logger = nil
 require_relative 'stable-sort'
+require_relative 'schema-check'
+SchemaCheck.run(showcase)
 
 responses = JSON.parse(File.read(requests)).map do |path, body, type|
   code, headers, rack_body = begin

@@ -3,8 +3,9 @@
 #
 #   rails-json SHOWCASE_DIR DATABASE OUT.json PATH...
 #
-# OUT.json maps each path to its status and body. The database is only read. ACCEPT overrides
-# the Accept header, application/json, so it can render pages too.
+# OUT.json maps each path to its status and body. The database gets any index db/schema.rb has
+# that it lacks (bin/schema-check.rb); each request is rolled back. ACCEPT overrides the Accept
+# header, application/json, so it can render pages too.
 # (No `require` before Rails boots: it would load gems ahead of showcase's Gemfile.)
 
 showcase, database, out, *paths = ARGV
@@ -13,15 +14,23 @@ ENV['RAILS_APP_DB'] = File.basename(database, '.sqlite3')
 ENV['RAILS_STORAGE'] ||= File.join(showcase, 'storage')
 Dir.chdir(showcase)
 require File.expand_path('config/environment', showcase)
+# Rails reads users from the index database beside the event's when it knows the event's owner;
+# without one there, SQLite would make an empty one and every page would fail.
+index = File.join(ENV['RAILS_DB_VOLUME'], 'index.sqlite3')
+FileUtils.cp(File.join(showcase, 'db/index.sqlite3'), index) unless File.exist?(index)
 ActiveRecord::Base.logger = nil
 require_relative 'stable-sort'
+
+require_relative 'schema-check'
+SchemaCheck.run(showcase)
 
 # The host bin/compare-json also asks this app with, for full URLs.
 HOST = 'showcase.test'
 
-responses = paths.to_h do |path|
+# Renders one path. The router alone doesn't turn a missing record into a 404, or other errors into
+# a 500, the way the full middleware stack does.
+def render(path)
   path_info, query = path.split('?', 2)
-  # The router alone doesn't turn a missing record into a 404 the way the full middleware stack does.
   code, _headers, body = begin
     Rails.application.routes.call(
       'PATH_INFO' => path_info, 'REQUEST_METHOD' => 'GET', 'QUERY_STRING' => query || '',
@@ -29,10 +38,31 @@ responses = paths.to_h do |path|
     )
   rescue ActiveRecord::RecordNotFound
     [404, {}, ['']]
+  rescue StandardError => e
+    warn "#{path}: #{e.class}: #{e.message}"
+    if ENV['TRACE']
+      cause = e
+      while cause
+        warn "  #{cause.class}: #{cause.message}", cause.backtrace.grep(/showcase/).first(6).map { |line| "    #{line}" }
+        cause = cause.cause
+      end
+    end
+    [500, {}, ['']]
   end
   text = +''
   body.each { |part| text << part }
   body.close if body.respond_to?(:close)
-  [path, { 'status' => code, 'body' => text.force_encoding('utf-8') }]
+  { 'status' => code, 'body' => text.force_encoding('utf-8') }
+end
+
+# Each request runs in a transaction that's rolled back: showing a final creates its scores, which
+# would change what later pages see, here and in this app.
+responses = paths.to_h do |path|
+  response = nil
+  ActiveRecord::Base.transaction do
+    response = render(path)
+    raise ActiveRecord::Rollback
+  end
+  [path, response]
 end
 File.write(out, JSON.generate(responses))

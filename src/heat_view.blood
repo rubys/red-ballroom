@@ -1,0 +1,368 @@
+/// `scores/heat.html.erb`, with `_heat_header`, `_info_box`, `_table_heat` and
+/// `_navigation_footer`, drawn from a [[HeatPage]].
+namespace showcase
+
+/// The number input's `pattern`, two digits.
+priv const PATTERN: str = "^\\d\\d$"
+
+priv fn raw(s: str) -> http.SafeHtml { http.SafeHtml.raw_trusted(s.clone()) }
+
+pub fn heat_view(s: Settings, p: HeatPage) -> http.SafeHtml {
+    let callbacks = match p.callbacks { .Some(n) => html"data-callbacks=\"$n\"", .None => html.empty() }
+    let slot = match p.slot { .Some(n) => html"data-slot=\"$n\"", .None => html.empty() }
+    let body = html"""
+    <div class="flex flex-col h-screen max-h-screen w-full">
+      <div class="flex-shrink-0">
+        ${heat_header(s, p)}
+      </div>
+
+      <div class="flex-shrink-0">
+        ${info_box(p)}
+      </div>
+
+      <div class="flex-1 flex flex-col overflow-hidden"
+        data-controller="score" data-drop-action="${s.base}/scores/${p.judge}/post"
+        data-start-action="${s.base}/event/start_heat" data-heat="${p.number}"
+        $callbacks
+        $slot
+        >
+
+        <div class="flex-1 flex flex-row overflow-hidden">
+          ${table_heat(s, p)}
+        </div>
+
+        <div class="flex-shrink-0">
+          ${navigation_footer(s, p)}
+        </div>
+      </div>
+    """
+    layout(s, "mx-0 px-5", body, false)
+}
+
+priv fn heat_header(s: Settings, p: HeatPage) -> http.SafeHtml {
+    let combo = match p.combo { .Some(c) => html"/ $c", .None => html.empty() }
+    let backs = match p.judge_backs { .Some(b) => html"<div class=\"text-2xl\">${raw(b)}</div>", .None => html.empty() }
+    let slot = match p.slot_display {
+        .Some(d) => {
+            let names = p.multi_names ?? ""
+            let callbacks = match p.callbacks { .Some(n) => html"<span>(Callback $n)</span>", .None => html.empty() }
+            html"""
+            <div class="text-2xl font-normal">
+              $d
+              $names
+              $callbacks
+            </div>
+            """
+        }
+        .None => html.empty(),
+    }
+    html"""
+    <h1 class="grow font-bold text-4xl pt-1 pb-3 text-center mx-8">
+      <a rel="up" href="${s.base}/scores/${p.judge}/heatlist?style=radio#heat_${p.heat_id}">
+        <span>Heat ${p.number}:<br class="block sm:hidden"> ${p.dance}
+        $combo
+        </span>
+      </a>
+      $backs
+      $slot
+    </h1>
+    """
+}
+
+priv fn info_box(p: HeatPage) -> http.SafeHtml {
+    let errors = if p.feedback_errors.len() > 0 {
+        let items: Vec<http.SafeHtml> = []
+        for e in p.feedback_errors { items.push(html"<li>$e</li>") }
+        html"""
+        <div class="bg-red-100 border border-red-400 text-red-700 px-4 py-3 rounded mb-4">
+          <strong class="font-bold">Feedback Configuration Error</strong>
+          <p class="mb-2">Please fix these issues in <a href="/feedbacks" class="underline">Feedback Settings</a> before scoring:</p>
+          <ul class="list-disc list-inside">
+            $items
+          </ul>
+        </div>
+        """
+    } else { html.empty() }
+    html"""
+    $errors
+    <div data-controller="info-box">
+      <div class="info-button top-2">&#x24D8;</div>
+      <ul class="info-box">
+        <li>${raw(p.scoring_instructions)}</li>
+        <li>${p.navigation_instructions}</li>
+        <li>Clicking on the heat information at the top center of the page will return you to the heat list where you can quickly scroll and select a different heat.</li>
+      </ul>
+    </div>
+    """
+}
+
+priv fn navigation_footer(s: Settings, p: HeatPage) -> http.SafeHtml {
+    let prev = match p.prev {
+        .Some(link) => html"<a class=\"text-2xl lg:text-4xl\" rel=\"prev\" data-action=\"click-&gt;heat-app#navigatePrev\" href=\"$link\">&lt;&lt;</a>",
+        .None => html.empty(),
+    }
+    let next = match p.next {
+        .Some(link) => html"<a class=\"text-2xl lg:text-4xl\" rel=\"next\" data-action=\"click-&gt;heat-app#navigateNext\" href=\"$link\">&gt;&gt;</a>",
+        .None => html.empty(),
+    }
+    let open = if p.assign_judges {
+        let checked = if p.judge_present { "checked " } else { "" }
+        html"""
+        <h1 class="font-bold text-2xl pt-1 pb-3 flex-1 text-center" data-controller="assign-judges", data-present-url=${s.base}/people/${p.judge}/toggle_present>
+        <input type='checkbox' name="active" ${raw(checked)}class="w-6 h-6 mr-3">
+        """
+    } else {
+        html"<h1 class=\"font-bold text-2xl pt-1 pb-3 flex-1 text-center\">"
+    }
+    html"""
+    <div class="flex flex-row w-full flex-shrink-0">
+      <div class="align-middle">
+        $prev
+      </div>
+
+      $open
+        <a href="${s.base}/people/${p.judge}">${p.judge_name}</a>
+        <a href="${s.base}/">
+          <img class="absolute right-4 top-4 h-8" src="/${s.logo}" />
+        </a>
+      </h1>
+
+      <div class="align-middle">
+        $next
+      </div>
+    </div>
+    """
+}
+
+/// The feedback buttons of `_table_heat`, for one row.
+priv fn feedback_row(s: Settings, p: HeatPage, row: HeatRow, ballroom: bool) -> http.SafeHtml {
+    let span: i64 = if ballroom { 6 } else { 5 }
+    let disabled = if p.feedback_errors.len() > 0 { html" data-feedback-disabled=\"true\"" } else { html.empty() }
+    let overall = if p.scoring == "&" {
+        html"""
+        <div class="grid value w-full" data-value="${row.value}" style="grid-template-columns: 100px repeat(5, 1fr)">
+          <div class="bg-gray-200 inline-flex justify-center items-center">Overall</div>
+          <button disabled class="open-fb"><abbr>1</abbr><span>1</span></button>
+          <button disabled class="open-fb"><abbr>2</abbr><span>2</span></button>
+          <button disabled class="open-fb"><abbr>3</abbr><span>3</span></button>
+          <button disabled class="open-fb"><abbr>4</abbr><span>4</span></button>
+          <button disabled class="open-fb"><abbr>5</abbr><span>5</span></button>
+        </div>
+        """
+    } else if p.scoring == "@" {
+        html"""
+        <div class="grid value w-full" data-value="${row.value}" style="grid-template-columns: 100px repeat(4, 1fr)">
+          <div class="bg-gray-200 inline-flex justify-center items-center">Overall</div>
+          <button disabled class="open-fb"><abbr>B</abbr><span>B</span></button>
+          <button disabled class="open-fb"><abbr>S</abbr><span>S</span></button>
+          <button disabled class="open-fb"><abbr>G</abbr><span>G</span></button>
+          <button disabled class="open-fb"><abbr>GH</abbr><span>GH</span></button>
+        </div>
+        """
+    } else { html.empty() }
+    let buttons = if p.feedbacks.len() > 0 {
+        let highest = 0i64
+        for f in p.feedbacks { if (f.position ?? 0) > highest { highest = f.position ?? 0 } }
+        let cells: Vec<http.SafeHtml> = []
+        for order in 1..highest + 1 {
+            let found: Option<FeedbackRow> = .None
+            for f in p.feedbacks { if found is .None && f.position == .Some(order) { found = .Some(f.clone()) } }
+            cells.push(match found {
+                .Some(f) => html"<button disabled class=\"open-fb\"><abbr>${opt(f.abbr)}</abbr><span>${opt(f.value)}</span></button>",
+                .None => html"<span></span>",
+            })
+        }
+        html"""
+        <div class="grid grid-cols-2 w-full divide-x-2 divide-black">
+          <div class="grid grid-cols-5 good" data-value="${row.good}" title="Good Job With">
+            $cells
+          </div>
+          <div class="grid grid-cols-5 bad"  data-value="${row.bad}" title="Needs Work On">
+            $cells
+        </div>
+        """
+    } else if p.scoring == "&" || p.scoring == "@" {
+        let six = raw("""
+          <button disabled class="open-fb"><abbr>F</abbr><span>Frame</span></button>
+          <button disabled class="open-fb"><abbr>P</abbr><span>Posture</span></button>
+          <button disabled class="open-fb"><abbr>FW</abbr><span>Footwork</span></button>
+          <button disabled class="open-fb"><abbr>LF</abbr><span>Lead/&ZeroWidthSpace;Follow</span></button>
+          <button disabled class="open-fb"><abbr>T</abbr><span>Timing</span></button>
+          <button disabled class="open-fb"><abbr>S</abbr><span>Styling</span></button>
+        """)
+        html"""
+        <div class="grid good" data-value="${row.good_by_heat}" style="grid-template-columns: 100px repeat(6, 1fr)">
+          <div class="bg-gray-200 inline-flex justify-center items-center">Good</div>
+          $six
+        </div>
+        <div class="grid bad"  data-value="${row.bad_by_heat}" style="grid-template-columns: 100px repeat(6, 1fr)">
+          <div class="bg-gray-200 inline-flex justify-center items-center">Needs Work</div>
+          $six
+        </div>
+        """
+    } else if p.scoring == "+" {
+        let ten = raw("""
+            <button disabled class="open-fb"><abbr>DF</abbr><span>Dance Frame</span></button>
+            <button disabled class="open-fb"><abbr>T</abbr><span>Timing</span></button>
+            <button disabled class="open-fb"><abbr>LF</abbr><span>Lead/&ZeroWidthSpace;Follow</span></button>
+            <button disabled class="open-fb"><abbr>CM</abbr><span>Cuban Motion</span></button>
+            <button disabled class="open-fb"><abbr>RF</abbr><span>Rise & Fall</span></button>
+            <button disabled class="open-fb"><abbr>FW</abbr><span>Footwork</span></button>
+            <button disabled class="open-fb"><abbr>B</abbr><span>Balance</span></button>
+            <button disabled class="open-fb"><abbr>AS</abbr><span>Arm Styling</span></button>
+            <button disabled class="open-fb"><abbr>CB</abbr><span>Contra-Body</span></button>
+            <button disabled class="open-fb"><abbr>FC</abbr><span>Floor Craft</span></button>
+        """)
+        html"""
+        <div class="grid grid-cols-2 w-full divide-x-2 divide-black">
+          <div class="grid grid-cols-5 good" data-value="${row.good_by_heat}" title="Good Job With">
+            $ten
+          </div>
+          <div class="grid grid-cols-5 bad"  data-value="${row.bad_by_heat}" title="Needs Work On">
+            $ten
+          </div>
+        </div>
+        """
+    } else { html.empty() }
+    html"""
+    <tr data-controller="open-feedback" class="open-fb-row" data-heat="${row.heat_id}" data-feedback-action="${s.base}/scores/${p.judge}/post-feedback"$disabled>
+    <td colspan="$span">
+    $overall
+    $buttons
+    </td>
+    </tr>
+    """
+}
+
+priv fn table_heat(s: Settings, p: HeatPage) -> http.SafeHtml {
+    let ballroom = p.ballroom_column
+    let extra: i64 = if ballroom { 1 } else { 0 }
+    let wide = 5 + extra + p.scores.len().to_i64()
+    let names = if p.lead_follow {
+        html"<th class=\"text-left border-b-2 border-black\" rowspan=\"2\">Lead</th>\n<th class=\"text-left border-b-2 border-black\" rowspan=\"2\">Follow</th>"
+    } else {
+        html"<th class=\"text-left border-b-2 border-black\" rowspan=\"2\">Student</th>\n<th class=\"text-left border-b-2 border-black\" rowspan=\"2\">Partner</th>"
+    }
+    let ballroom_th = if ballroom { html"<th class=\"text-left border-b-2 border-black\" rowspan=\"2\">Ballroom</th>" } else { html.empty() }
+    let count = p.scores.len().to_i64()
+    let score_heads = if p.scoring == "#" {
+        html"<th class=\"text-center border-b-2 border-black\">Score</th>"
+    } else if p.callbacks is .Some && count > 0 {
+        let cells: Vec<http.SafeHtml> = []
+        for _ in p.scores { cells.push(html"<th class=\"border-b-2 border-black\"></th>") }
+        html"<th class=\"text-center\" colspan=\"$count%>\">Callback?</th>\n</tr>\n<tr>\n$cells"
+    } else if !(p.scoring == "&" || p.scoring == "+" || p.scoring == "@") {
+        let cells: Vec<http.SafeHtml> = []
+        for sc in p.scores { cells.push(html"<th class=\"border-b-2 border-black\">${if sc.trim() == "" { "-" } else { sc.clone() }}</th>") }
+        html"<th class=\"text-center\" colspan=\"$count%>\">Score</th>\n</tr>\n<tr>\n$cells"
+    } else { html.empty() }
+
+    let body: Vec<http.SafeHtml> = []
+    let lastcat: Option<str> = .None
+    let lastassign = false
+    let anyassign = false
+    let last_ballroom: Option<str> = .None
+    let feedback = !(p.scoring == "1" || p.scoring == "G" || p.scoring == "#")
+    for room in p.rooms {
+        if room.1.len() == 0 { continue }
+        let dance = room.1[0].dance_id
+        // `nil` is the one ballroom with no name.
+        let name: Option<str> = if room.0 == "" { .None } else { .Some(room.0.clone()) }
+        if last_ballroom is .Some && name != last_ballroom {
+            body.push(html"<tr><td colspan=\"$wide\" class=\"bg-black h-0.5\"></td></tr>")
+        }
+        last_ballroom = name.clone()
+        for row in room.1 {
+            if p.show == "only" && !row.assign { continue }
+            if row.dance_id != dance {
+                body.push(html"<tr><td colspan=\"$wide\" class=\"bg-gray-400 h-0.5\"></td></tr>")
+                dance = row.dance_id
+            }
+            if (p.sort == "level" && lastcat is .Some && lastcat != .Some(row.subcat.clone())) || (p.assign_judges && row.assign != lastassign && lastcat is .Some) {
+                let height = if p.judge_comments { "h-12" } else if p.sort == "level" { "h-6" } else { "h-4" }
+                body.push(html"<tr>\n<td class=\"$height\"></td>\n</tr>")
+            }
+            lastcat = .Some(row.subcat.clone())
+            lastassign = row.assign
+            anyassign = anyassign || row.assign
+            let student = match row.student { .Some(id) => html" data-student-id=\"$id\"", .None => html.empty() }
+            let pad = if p.sort != "level" { "py-2 " } else { "" }
+            let back_text = match row.back { .Some(b) => "$b", .None => "" }
+            let back_cell = if p.assign_judges && row.assign && p.show != "only" {
+                let shown = if row.back is .Some { html"$back_text" } else { raw("&#9733;") }
+                html"<td class=\"${pad}font-bold text-xl\"><span class=\"border-2 border-red-600 px-2 rounded-full\">$shown</span></td>"
+            } else {
+                html"<td class=\"${pad}text-xl\">$back_text</td>"
+            }
+            let ballroom_cell = if ballroom { html"<td class=\"${pad}text-center font-medium\">${name ?? "-"}</td>" } else { html.empty() }
+            let marks = if p.scoring == "#" {
+                html"""
+                <td><div class="mx-auto text-center">
+                  <input disabled data-score-target="score" class="text-center w-20 h-10 border-2 invalid:border-red-600" pattern="${raw(PATTERN)}"
+                    name="${row.heat_id}" value="${row.result}"%>
+                </div></td>
+                """
+            } else if p.callbacks is .Some {
+                let checked = if row.result == "" { "" } else { " checked" }
+                html"<td class=\"text-center\"><input type=\"checkbox\" name=\"${row.heat_id}\" value=\"${row.result}\"${raw(checked)}></td>"
+            } else if !(p.scoring == "+" || p.scoring == "&" || p.scoring == "@") {
+                let cells: Vec<http.SafeHtml> = []
+                for sc in p.scores {
+                    let checked = if row.result == sc { " checked" } else { "" }
+                    cells.push(html"<td class=\"text-center\"><input type=\"radio\" disabled name=\"${row.heat_id}\" value=\"$sc\"${raw(checked)}></td>")
+                }
+                html"$cells"
+            } else { html.empty() }
+            body.push(html"""
+            <tr class="hover:bg-yellow-200" id="${row.row_id}"$student>
+              $back_cell
+              $ballroom_cell
+              <td>${row.first_name}</td>
+              <td>${row.second_name}</td>
+              <td>${row.category_prefix}${row.subcat}</td>
+              <td>${row.studio}</td>
+              $marks
+            </tr>
+            """)
+            if feedback { body.push(feedback_row(s, p, row, ballroom)) }
+            if p.judge_comments {
+                body.push(html"""
+                <tr>
+                  <td></td>
+                  <td colspan="${4 + extra}">
+                  <textarea disabled data-score-target="comments" data-heat="${row.heat_id}"
+                    class="resize-none block p-2.5 w-full text-sm text-gray-900 bg-gray-50 rounded-lg border border-gray-300 focus:ring-blue-500 focus:border-blue-500"
+                    >${row.comment}</textarea>
+                  </td>
+                </tr>
+                """)
+            }
+        }
+    }
+    if !anyassign {
+        body.push(if p.assign_judges {
+            html"<tr>\n<td colspan=\"$wide\"><p class=\"m-5\">No couples assigned to this judge for this heat.</p></td>\n</tr>"
+        } else {
+            html"<tr>\n<td colspan=\"${5 + extra}\"><p class=\"m-5\">No couples on the floor for this heat.</p></td>\n</tr>"
+        })
+    }
+    html"""
+    <div class="grow flex flex-col border-2 border-slate-400 overflow-y-auto">
+    <div class="hidden text-red-600 text-4xl" data-score-target="error"></div>
+    <table class="table-auto border-separate border-spacing-y-1 mx-4">
+    <thead>
+      <tr>
+        <th class="text-left border-b-2 border-black" rowspan="2">Back</th>
+        $ballroom_th
+        $names
+        <th class="text-left border-b-2 border-black" rowspan="2">Category</th>
+        <th class="text-left border-b-2 border-black" rowspan="2">Studio</th>
+        $score_heads
+      </tr>
+    </thead>
+    $body
+    </table>
+    </div>
+    </div>
+    """
+}
