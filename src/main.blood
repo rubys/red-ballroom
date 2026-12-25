@@ -41,20 +41,34 @@ pub struct Settings {
 }
 
 pub fn Settings.from_env(database: str) -> Settings needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let names = ["RAILS_APP_DB", "SHOWCASE_LOGO", "RAILS_LOCALE", "RAILS_STORAGE", "RAILS_RELATIVE_URL_ROOT", "RAILS_APP_SCOPE", "RED_BALLROOM_COMPARE"]
+    let vars: Vec<(str, str)> = []
+    for name in names { if std.sys.Env.var(name) is .Some(v) { vars.push((name.clone(), v)) } }
+    vars.push(("SHOWCASE_HEAD", std.sys.Fs.read_text(std.sys.Env.var("SHOWCASE_HEAD") ?? "head.html") ?? DEFAULT_HEAD))
+    Settings.from_vars(vars, database)
+}
+
+/// The settings from `vars`, as the environment gives them, but with `SHOWCASE_HEAD` the text
+/// itself. `database` names the file, for when `RAILS_APP_DB` doesn't.
+pub fn Settings.from_vars(vars: [(str, str)], database: str) -> Settings {
     let parts = database.split("/")
     let file = parts[parts.len() - 1].clone()
-    let db = std.sys.Env.var("RAILS_APP_DB") ?? file.replace(".sqlite3", "")
-    let head = std.sys.Fs.read_text(std.sys.Env.var("SHOWCASE_HEAD") ?? "head.html") ?? DEFAULT_HEAD
+    let compare = var(vars, "RED_BALLROOM_COMPARE")
     Settings {
-        db,
-        head,
-        logo: std.sys.Env.var("SHOWCASE_LOGO") ?? "intertwingly.png",
-        locale: (std.sys.Env.var("RAILS_LOCALE") ?? "en_US").replace("_", "-"),
-        storage: std.sys.Env.var("RAILS_STORAGE") ?? "storage",
-        base: base_path(std.sys.Env.var("RAILS_RELATIVE_URL_ROOT"), std.sys.Env.var("RAILS_APP_SCOPE")),
-        deal_in_order: std.sys.Env.var("RED_BALLROOM_COMPARE") is .Some,
-        keep_ranks: match std.sys.Env.var("RED_BALLROOM_COMPARE") { .Some(v) => v == "writes", .None => true },
+        db: var(vars, "RAILS_APP_DB") ?? file.replace(".sqlite3", ""),
+        head: var(vars, "SHOWCASE_HEAD") ?? DEFAULT_HEAD,
+        logo: var(vars, "SHOWCASE_LOGO") ?? "intertwingly.png",
+        locale: (var(vars, "RAILS_LOCALE") ?? "en_US").replace("_", "-"),
+        storage: var(vars, "RAILS_STORAGE") ?? "storage",
+        base: base_path(var(vars, "RAILS_RELATIVE_URL_ROOT"), var(vars, "RAILS_APP_SCOPE")),
+        deal_in_order: compare is .Some,
+        keep_ranks: match compare { .Some(v) => v == "writes", .None => true },
     }
+}
+
+priv fn var(vars: [(str, str)], name: str) -> Option<str> {
+    for (k, v) in vars { if k == name { return .Some(v.clone()) } }
+    .None
 }
 
 priv const DEFAULT_HEAD: str = "<title>Showcase</title>\n<meta charset=\"UTF-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n"

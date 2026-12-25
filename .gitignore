@@ -3,3 +3,4 @@ bin/showcase
 head.html
 public/
 storage/
+worker/*.wasm

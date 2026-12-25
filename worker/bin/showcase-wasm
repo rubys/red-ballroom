@@ -1,0 +1,45 @@
+#!/usr/bin/env node
+// Serves Red Ballroom's WebAssembly build over HTTP, configured from the environment as
+// bin/showcase is (DATABASE, PORT, RAILS_APP_DB, SHOWCASE_HEAD, ...), so that the comparisons in
+// bin/ can be pointed at it with BLOOD_SHOWCASE. The database is read once; after each request
+// that changes it, its new bytes are written back to the file.
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { RedBallroom } from '../js/red-ballroom.mjs';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const env = process.env;
+const database = env.DATABASE ?? 'storage/app.sqlite3';
+const port = Number(env.PORT ?? 3000);
+
+const rb = await RedBallroom.load(fs.readFileSync(env.RED_BALLROOM_WASM ?? path.join(here, '..', 'red-ballroom.wasm')));
+const names = ['RAILS_APP_DB', 'SHOWCASE_LOGO', 'RAILS_LOCALE', 'RAILS_STORAGE', 'RAILS_RELATIVE_URL_ROOT', 'RAILS_APP_SCOPE', 'RED_BALLROOM_COMPARE'];
+const config = names.filter(n => env[n] !== undefined).map(n => `${n}=${env[n]}`);
+if (env.RAILS_APP_DB === undefined) config.push(`RAILS_APP_DB=${path.basename(database).replace('.sqlite3', '')}`);
+let head = '';
+try { head = fs.readFileSync(env.SHOWCASE_HEAD ?? 'head.html', 'utf8'); } catch {}
+rb.open(fs.readFileSync(database), { config: config.join('\n'), head });
+
+const server = http.createServer((req, res) => {
+  const chunks = [];
+  req.on('data', c => chunks.push(c));
+  req.on('end', () => {
+    let headers = '';
+    for (let i = 0; i < req.rawHeaders.length; i += 2) headers += `${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}\r\n`;
+    const answer = rb.request(req.method, req.url, { headers, body: new Uint8Array(Buffer.concat(chunks)) });
+    if (answer.changed) {
+      const tmp = `${database}.wasm-tmp`;
+      fs.writeFileSync(tmp, rb.image());
+      fs.renameSync(tmp, database);
+    }
+    const out = { 'Content-Length': answer.body.length };
+    if (answer.contentType) out['Content-Type'] = answer.contentType;
+    for (const [k, v] of answer.headers) out[k] = v;
+    res.writeHead(answer.status, out);
+    res.end(req.method === 'HEAD' ? undefined : answer.body);
+  });
+});
+server.listen(port, '127.0.0.1', () => console.error(`http://localhost:${port}`));
+for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => server.close(() => process.exit(0)));

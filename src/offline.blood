@@ -1,0 +1,62 @@
+/// What a browser needs to run this app itself, from the WebAssembly build (worker/): a page that
+/// installs the service worker (`public/sw.js`), the settings and `<head>` the build is given, and
+/// a copy of the event's database. None of these is in showcase.
+namespace showcase
+
+@derive(std.Json)
+priv struct OfflineConfig {
+    /// `NAME=value` lines, as the server reads them from its environment.
+    config: str,
+    head: str,
+    base: str,
+}
+
+/// `GET /offline/{judge}`: installs the service worker, then opens the judge's heat list, which
+/// from then on this browser draws itself.
+pub fn offline_page(c: red.Context, s: Settings) -> http.Response {
+    let judge = std.num.parse_i64(c.segment(0)) ?? 0
+    let base = s.base.clone()
+    http.Response.html(200, html"""
+    <!DOCTYPE html>
+    <html>
+      <head>
+        ${http.SafeHtml.raw_trusted(s.head.clone())}
+      </head>
+      <body class="p-8 font-sans">
+        <h1 class="text-2xl font-bold mb-4">Scoring without a network</h1>
+        <p id="status">Copying the event to this browser&hellip;</p>
+        <script type="module">
+          const status = document.getElementById('status');
+          const done = () => { location.replace('$base/scores/$judge/heatlist'); };
+          if (!('serviceWorker' in navigator)) {
+            status.textContent = 'This browser cannot run the app itself (no service workers).';
+          } else {
+            navigator.serviceWorker.register('$base/sw.js', { type: 'module', scope: '$base/' })
+              .then(r => navigator.serviceWorker.ready)
+              .then(() => navigator.serviceWorker.controller ? done() :
+                navigator.serviceWorker.addEventListener('controllerchange', done))
+              .catch(e => { status.textContent = 'Could not install: ' + e; });
+          }
+        </script>
+      </body>
+    </html>
+    """)
+}
+
+/// `GET /offline/config`: what the WebAssembly build is opened with.
+pub fn offline_config(s: Settings) -> http.Response {
+    let lines: Vec<str> = ["RAILS_APP_DB=${s.db}", "SHOWCASE_LOGO=${s.logo}", "RAILS_LOCALE=${s.locale.replace("-", "_")}",
+        "RAILS_STORAGE=${s.storage}", "RAILS_RELATIVE_URL_ROOT=${s.base}"]
+    http.Response.json(200, OfflineConfig { config: std.text.join(lines, "\n"), head: s.head.clone(), base: s.base.clone() })
+}
+
+/// `GET /offline/database`: the event's database, whole, as a SQLite file.
+pub fn offline_database() -> http.Response needs { sql.sqlite.Snapshot } fails { sql.Error } {
+    let image = sql.sqlite.Snapshot.image()?
+    http.Response {
+        status: 200,
+        content_type: "application/vnd.sqlite3",
+        headers: "Cache-Control: no-store\r\n",
+        body: .Bytes(image),
+    }
+}

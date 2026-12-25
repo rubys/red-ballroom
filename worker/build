@@ -1,0 +1,16 @@
+#!/bin/sh
+# Builds the WebAssembly app and puts it, with its JavaScript, where the service worker
+# (public/sw.js) loads them: public/assets/offline/.
+set -e
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(dirname "$here")
+out=${1:-$here/red-ballroom.wasm}
+: "${BLOOD_WASM_LD:=/opt/homebrew/opt/lld/bin/wasm-ld}"
+: "${BLOOD_CC:=/opt/homebrew/opt/llvm/bin/clang}"
+export BLOOD_WASM_LD BLOOD_CC
+cd "$root"
+blood build worker --release --emit cdylib --target wasm32-unknown-unknown -o "$out"
+mkdir -p public/assets/offline
+cp "$out" public/assets/offline/red-ballroom.wasm
+cp worker/js/red-ballroom.mjs public/assets/offline/red-ballroom.js
+cp worker/js/sw.js public/sw.js

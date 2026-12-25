@@ -1,0 +1,122 @@
+/// Red Ballroom in a browser: the whole app, compiled to WebAssembly, answering the requests a
+/// worker hands it from a copy of the event's database held in memory.
+///
+/// The host opens a database with `rb_open`, passes each request to `rb_request`, reads the answer
+/// with `rb_read`, and after a request that changed something takes the database's new bytes with
+/// `rb_image` to keep. Each request opens the bytes, answers, and puts back what it changed.
+namespace worker
+
+struct State {
+    image: Vec<u8>,
+    settings: showcase.Settings,
+    /// The last answer: `status\ncontent-type\nheader-bytes\n`, the header lines, and the body.
+    answer: Vec<u8>,
+    /// Whether the last request changed the database.
+    changed: bool,
+}
+
+/// No live updates: there is nobody else in this browser to send them to.
+layer NoCable: red.Cable {
+    fn sign(topic: str) -> str { topic.clone() }
+    fn protocol() -> red.CableProtocol { .TurboCable }
+    fn broadcast(topic: str, message: str) { let _ = topic.len() + message.len() }
+    fn adopt(move conn: http.DetachedConn) { let _ = conn.into_raw() }
+}
+
+/// The time the host passes in with each request.
+layer HostClock(ns: u64): std.sys.Clock {
+    fn now() -> u64 { ns }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: ns.to_i64() } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { let _ = t; 0 }
+    fn sleep(d: std.time.Duration) { let _ = d }
+}
+
+priv fn text(b: [u8]) -> str { std.bytes.to_str(b) ?? "" }
+
+/// Keeps `image`, the bytes of an event's database, with `config`: `NAME=value` lines naming
+/// what the server reads from its environment (`RAILS_APP_DB`, `SHOWCASE_LOGO`, `RAILS_LOCALE`, `RAILS_STORAGE`, `RAILS_RELATIVE_URL_ROOT`, `RAILS_APP_SCOPE`,
+/// `RED_BALLROOM_COMPARE`), and `head`, what goes in each page's `<head>` (the contents of the
+/// file `SHOWCASE_HEAD` names). Returns a handle, or 0.
+@export("rb_open")
+pub fn rb_open(image: [u8], config: [u8], head: [u8]) -> u64 {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(image)
+    let vars: Vec<(str, str)> = []
+    for line in text(config).split("\n") {
+        let i = line.find("=") ?? continue
+        vars.push((line[0..i].clone(), line[i + 1..line.len()].clone()))
+    }
+    if head.len > 0u64 { vars.push(("SHOWCASE_HEAD", text(head))) }
+    let settings = showcase.Settings.from_vars(vars, "event")
+    std.hot.box_new<State>(State { image: bytes.into_vec(), settings, answer: [], changed: false })
+}
+
+@export("rb_close")
+pub fn rb_close(handle: u64) -> bool { std.hot.try_box_drop<State>(handle) }
+
+priv fn method_of(m: u32) -> http.Method {
+    match m { 1u32 => .Post, 2u32 => .Put, 3u32 => .Delete, 4u32 => .Patch, 5u32 => .Head, _ => .Get }
+}
+
+/// Answers one request: `method` 0 GET, 1 POST, 2 PUT, 3 DELETE, 4 PATCH, 5 HEAD; `headers` as
+/// CRLF-ended lines. Returns the length of the answer `rb_read` copies, or 0 for a bad handle.
+@export("rb_request")
+pub fn rb_request(handle: u64, now_ns: u64, method: u32, target: [u8], headers: [u8], body: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let out = std.bytes.Bytes.new()
+    let image: Vec<u8> = provide { HostClock(now_ns), std.sys.Fs.Empty, std.sys.Stdio.Null } {
+        try {
+            provide { sql.sqlite.Image(s.image.view_of(), .{}), NoCable, showcase.Showcase(s.settings), red.App } {
+                let r = http.call(method_of(method), text(target), text(headers), text(body))
+                out.push_str("${r.status}\n${r.content_type}\n${r.headers.len()}\n")
+                out.push_str(r.headers)
+                out.push_bytes(r.body.as_bytes())
+                if method != 0u32 || sql.sqlite.Sqlite.changes()? != 0 { sql.sqlite.Snapshot.image()? } else { [] }
+            }
+        } catch {
+            e => {
+                out.clear()
+                out.push_str("500\ntext/plain\n0\nRed Ballroom couldn't open the database: $e")
+                []
+            }
+        }
+    }
+    s.changed = image.len() > 0u64
+    if s.changed { s.image = image }
+    s.answer = out.into_vec()
+    s.answer.len().to_u32()
+}
+
+/// Copies the last answer into `out`.
+@export("rb_read")
+pub fn rb_read(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let n = out.len
+    copy(s.answer.view_of(), mut out[0u64..n])
+}
+
+/// The length of the database's bytes; `changed[0]` is 1 when the last request changed them.
+@export("rb_image_len")
+pub fn rb_image_len(handle: u64, mut changed: [u32]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    if changed.len > 0u64 { changed[0] = if s.changed { 1u32 } else { 0u32 } }
+    s.image.len().to_u32()
+}
+
+/// Copies the database's bytes into `out`.
+@export("rb_image")
+pub fn rb_image(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let n = out.len
+    copy(s.image.view_of(), mut out[0u64..n])
+}
+
+priv fn copy(from: [u8], mut out: [u8]) -> u32 {
+    let n = if from.len < out.len { from.len } else { out.len }
+    for i in 0u64..n { out[i] = from[i] }
+    n.to_u32()
+}
