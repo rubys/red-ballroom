@@ -647,8 +647,9 @@ pub fn heat_page(c: red.Context, s: Settings, with_slot: bool) -> http.Response 
             for i in 0..numbers.len() { if numbers[i].number == .Some(heat.number) { at = i; break } }
             let x = songs[at % songs.len()].clone()
             song = .Some(SongInfo {
-                // Rails signs a link to the file; this app doesn't serve the files yet.
-                src: "${s.base}/songs/${x.id}/file",
+                // Rails signs a link to the file; this app doesn't serve the files yet. With no
+                // file attached there is no link.
+                src: if x.content_type is .Some { "${s.base}/songs/${x.id}/file" } else { "" },
                 content_type: opt(x.content_type),
                 title: opt(x.title),
                 artist: if opt(x.artist).trim() == "" { "" } else { opt(x.artist) },
