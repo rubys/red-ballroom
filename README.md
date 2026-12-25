@@ -199,13 +199,34 @@ blood build --dev showcase.main -o bin/showcase
 DATABASE=~/git/showcase/db/2025-boston-april.sqlite3 bin/showcase   # then open /offline/<judge id>
 ```
 
-**Status.** Being built. To check it, `worker/bin/showcase-wasm` answers from the WebAssembly
+**Status.** Working, and matching Rails. `worker/bin/showcase-wasm` answers from the WebAssembly
 build, loaded from the native server's JSON, and posts the changes back after each request, so
-every comparison against Rails also exercises the download, the changes and the upload.
+every comparison against Rails also exercises the download, the changes and the upload. On the
+103 events dated from October 2026 on:
+
+| Comparison, through the WebAssembly | Databases matched | Compared |
+|---|---|---|
+| `compare-pages` | 103 of 103 | 5,081 responses |
+| `compare-json` | 103 of 103 | 705 responses |
+| `compare-writes` | 62 of 62 | 1,546 requests |
+| `compare-finals` | 3 of 3 | 348 pages, 1,472 scores written or removed |
+
+`bin/compare-offline`, native against Rails, over every event database: 465 of 465 matched, with
+465 downloads and 9,300 uploads compared; Rails refuses 8 more as an old schema. A headless Chrome
+test installs the worker, scores with the server stopped, stops the service worker, finds the
+scores still there after a reload, and sees them on the server once it's back.
+
+The largest event (22,189 rows, 45 indexes) downloads as 2.26 MB of JSON and loads into the
+worker in 335 to 430 ms; without its indexes, 242 ms.
+
+One difference is expected. A score that exists in the browser only between two uploads (made
+and removed again, as one batch request can do) uses up an id there and in Rails, but the
+upload, being final values, never mentions it. So the next new score can get an id one lower than
+Rails would give it. Every score that exists has the same id in the browser and on the server.
+Over every database, this showed up only in showcase's development database.
 
 **Not done.** No live updates in the browser while offline. The JSON is every judge's view of the
-event, not yet one judge's. Showcase's Rails app needs the same two routes before judges could use
-this against production. Copying the database as bytes would make a cold start faster; once
+event, not yet one judge's. Copying the database as bytes would make a cold start faster; once
 blood#5372 lands, that is worth measuring against this.
 
 ## Run it
