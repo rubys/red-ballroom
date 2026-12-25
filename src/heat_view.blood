@@ -636,6 +636,10 @@ priv fn cards_heat(p: HeatPage) -> http.SafeHtml {
         for card in p.cards {
             if card.result != score { continue }
             let lvl = card.level.clone()
+            let student_attrs = match card.student {
+                .Some(st) => html" data-student-id=\"$st\" id=\"heat_${card.heat_id}_student_$st\"",
+                .None => html" id=\"heat_${card.heat_id}\"",
+            }
             let squeezed = card.subcat.replace(" ", "")
             let (top, bottom) = match card.back {
                 .Some(b) => (html"""
@@ -656,7 +660,7 @@ priv fn cards_heat(p: HeatPage) -> http.SafeHtml {
                 }
             }
             cards.push(html"""
-            <div class='grid align-middle w-20 my-[1%] min-h-[12%] sm:min-h-[24%] mx-1 border-2 rounded-lg text-center head-$lvl' draggable="true" data-heat="${card.heat_id}" id="heat_${card.heat_id}">
+            <div class='grid align-middle w-20 my-[1%] min-h-[12%] sm:min-h-[24%] mx-1 border-2 rounded-lg text-center head-$lvl' draggable="true" data-heat="${card.heat_id}"$student_attrs>
               $top
               <span class="text-l my-auto">${card.first_name}
               ${card.second_name}</span>

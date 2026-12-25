@@ -112,9 +112,9 @@ floor, the dance's song, a Start Heat button), and finals: the couples called ba
 semi-final, by the most callbacks, and each split of a packed heat on its own. Opening a final
 gives every couple the judge hasn't ranked a rank that is left, at random, and keeps it, as Rails
 does. Comparing pages, both deal those ranks in heat order instead (`RED_BALLROOM_COMPARE`, and
-`Array#shuffle` returning the array in `bin/rails-json` and `bin/rails-post`). The cards style
-answers 500 under category scoring, as showcase does: its `dom_id` can't name the stand-in for a
-student.
+`Array#shuffle` returning the array in `bin/rails-json` and `bin/rails-post`). Under category
+scoring the cards style failed in showcase, whose `dom_id` couldn't name the stand-in for a student;
+since showcase 3dfdf17b each student has a card, which this app matches.
 
 The last full runs found no differences. `bin/compare-pages`, heat lists plus heat pages for up to
 three judges (the first and last heats, a random dozen, fractional and multi-dance heats with each

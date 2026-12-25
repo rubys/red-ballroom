@@ -99,6 +99,8 @@ pub struct SongInfo {
 /// A couple's card, which the judge drags to a mark.
 pub struct HeatCard {
     pub heat_id: i64,
+    /// Under category scoring, the student the card stands for.
+    pub student: Option<i64>,
     pub level: str,
     /// The back number, when the event shows them and the lead has one.
     pub back: Option<i64>,
@@ -382,6 +384,7 @@ pub fn heat_page(c: red.Context, s: Settings, with_slot: bool) -> http.Response 
         let follow = back_name(h.follow_name ?? "")
         cards.push(HeatCard {
             heat_id: h.id,
+            student: if category_scoring { .Some(x.student) } else { .None },
             level: level_initials(t, x.entry.level_id),
             back: if event.backnums ?? false { h.back } else { .None },
             subcat: subject_class(t, event, x.entry, pro(data, h), false),
@@ -390,15 +393,6 @@ pub fn heat_page(c: red.Context, s: Settings, with_slot: bool) -> http.Response 
             category: if combine && (opt(h.category) == "Open" || opt(h.category) == "Closed") { opt(h.category) } else { "" },
             result: subject_result(my_scores, x, category_scoring, category_id, slot),
         })
-    }
-    // `dom_id` of the OpenStruct that stands for a student under category scoring fails in Rails,
-    // once there is a card to draw.
-    if category_scoring && !final && category_name != "Solo" && style == "cards" && scores.len() > 0 {
-        let marks = scores.clone()
-        marks.push("")
-        if cards.any({ x => marks.any({ m => m == x.result }) }) {
-            return http.Response.text(500, "undefined method 'param_key' for nil")
-        }
     }
     // Any style but radio groups the marks by score, so `_table_heat` finds none, and a callback
     // checkbox fails on it.
