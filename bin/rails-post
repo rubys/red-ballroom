@@ -4,7 +4,7 @@
 #   rails-post SHOWCASE_DIR DATABASE OUT.json REQUESTS.json
 #
 # REQUESTS.json is a list of [path, body] or [path, body, content type]; OUT.json lists each
-# response's status, body and Location. The
+# response's status, body and Location, and the Turbo broadcasts the request made. The
 # database is changed. (No `require` before Rails boots: it would load gems ahead of showcase's
 # Gemfile.)
 
@@ -26,7 +26,11 @@ Array.prepend(Module.new { def shuffle(*) = dup })
 require_relative 'schema-check'
 SchemaCheck.run(showcase)
 
+require_relative 'broadcasts'
+Broadcasts.record!
+
 responses = JSON.parse(File.read(requests)).map do |path, body, type|
+  Broadcasts.take
   code, headers, rack_body = begin
     Rails.application.routes.call(
       'PATH_INFO' => path, 'REQUEST_METHOD' => 'POST', 'QUERY_STRING' => '',
@@ -44,6 +48,7 @@ responses = JSON.parse(File.read(requests)).map do |path, body, type|
   text = +''
   rack_body.each { |part| text << part }
   rack_body.close if rack_body.respond_to?(:close)
-  { 'status' => code, 'body' => text.force_encoding('utf-8'), 'location' => headers['location'] }
+  { 'status' => code, 'body' => text.force_encoding('utf-8'), 'location' => headers['location'],
+    'broadcasts' => Broadcasts.take }
 end
 File.write(out, JSON.generate(responses))

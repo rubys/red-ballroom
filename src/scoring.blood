@@ -127,20 +127,6 @@ priv fn shown(v: Option<std.json.Value>) -> str {
 /// `String#blank?` for an optional value.
 priv fn blank_value(v: Option<str>) -> bool { (v ?? "").trim() == "" }
 
-/// `Time#to_s` for a stored UTC time: `2026-12-24 14:13:07 UTC`.
-priv fn time_to_s(stored: str) -> str {
-    let t = stored.trim()
-    if std.text.len(t) < 19 { return "$t UTC" }
-    "${t[0..19]} UTC"
-}
-
-/// What the live-scores pages refresh on: the time of the last change.
-priv fn broadcast_update(db: str, stamp: str) needs { red.Cable } {
-    let at = time_to_s(stamp)
-    red.broadcast("live-scores-$db", red.turbo_stream("replace", "last-score-update",
-        html"  <span class=\"hidden\" id=\"last-score-update\">$at</span>\n"))
-}
-
 /// `POST /scores/:judge/batch`, `scores#batch_scores`: scores the app queued while offline. Each is
 /// found or created by judge, heat and slot, then given its value, comments and feedback; an empty
 /// one is deleted, unless judges are assigned, when its existence is the assignment. One that fails
@@ -166,14 +152,15 @@ pub fn batch_scores(c: red.Context, db: str) -> http.Response needs { red.Cable,
     let assign = sql.query_as<AssignJudges>("SELECT assign_judges FROM events LIMIT 1", [])?
     let keep_empty = !(assign.len() > 0 && assign[0].assign_judges == .Some(0))
 
-    let result = sql.tx_write(|mut t: sql.Tx| -> Batch {
-        let id: u64 = t.id()
-        provide { sql.InTx(id) } {
-            apply_batch(judge, items, keep_empty)?
-        }
-    })?
     // Rails enqueues the broadcasts; they go out once the transaction is over.
-    for stamp in result.stamps { broadcast_update(db, stamp) }
+    let result = provide { red.Cable.Held } {
+        sql.tx_write(|mut t: sql.Tx| -> Batch {
+            let id: u64 = t.id()
+            provide { sql.InTx(id) } {
+                apply_batch(db, judge, items, keep_empty)?
+            }
+        })?
+    }
     let succeeded = result.succeeded
     let failed = result.failed
     let w = std.json.Writer.new()
@@ -205,14 +192,11 @@ pub fn batch_scores(c: red.Context, db: str) -> http.Response needs { red.Cable,
 priv struct Batch {
     succeeded: Vec<(i64, Option<i64>)>,
     failed: Vec<(Option<std.json.Value>, Option<i64>, str)>,
-    /// When each change that the live-scores pages hear about happened.
-    stamps: Vec<str>,
 }
 
-priv fn apply_batch(judge: i64, items: Vec<std.json.Value>, keep_empty: bool) -> Batch needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+priv fn apply_batch(db: str, judge: i64, items: Vec<std.json.Value>, keep_empty: bool) -> Batch needs { red.Cable, sql.Db, std.sys.Clock } fails { sql.Error } {
     let succeeded: Vec<(i64, Option<i64>)> = []
     let failed: Vec<(Option<std.json.Value>, Option<i64>, str)> = []
-    let stamps: Vec<str> = []
     for item in items {
         let heat_param = member(item, "heat")
         let slot: Option<i64> = match member(item, "slot") { .Some(v) => .Some(ruby_to_i(v)), .None => .None }
@@ -232,48 +216,36 @@ priv fn apply_batch(judge: i64, items: Vec<std.json.Value>, keep_empty: bool) ->
         let slot_sql = if slot is .Some { "slot = ?" } else { "slot IS ?" }
         let existing = sql.query_as<StoredScore>(
             "SELECT id, value, comments, good, bad, updated_at FROM scores WHERE judge_id = ? AND heat_id = ? AND $slot_sql ORDER BY id LIMIT 1",
-            [sql.int(judge), sql.int(heat), slot_val.clone()])?
+            [sql.int(judge), sql.int(heat), slot_val])?
         let score = if existing.len() > 0 { existing[0].clone() } else {
             let now = red.db_now()
-            let row = sql.returning_one<NewId>(
-                "INSERT INTO scores (judge_id, heat_id, slot, created_at, updated_at) VALUES (?, ?, ?, ?, ?) RETURNING id",
-                [sql.int(judge), sql.int(heat), slot_val, sql.text(now), sql.text(now)])?
-            StoredScore { id: row.id, value: .None, comments: .None, good: .None, bad: .None, updated_at: .Some(now) }
+            let id = create_score(db, .None, judge, ScoreKey { heat_id: .Some(heat), slot, person_id: .None }, no_values(), now)?
+            StoredScore { id, value: .None, comments: .None, good: .None, bad: .None, updated_at: .Some(now) }
         }
         let value = as_string(member(item, "score"))
         let comments = as_string(member(item, "comments"))
         let good = as_string(member(item, "good"))
         let bad = as_string(member(item, "bad"))
-        let has_data = value is .Some || comments is .Some || good is .Some || bad is .Some
         let empty = blank_value(value) && blank_value(comments) && blank_value(good) && blank_value(bad)
+        let now = ScoreValues { value, good, bad, comments }
         if empty && !keep_empty {
-            let _ = sql.exec("DELETE FROM scores WHERE id = ?", [sql.int(score.id)])?
-            if has_data { stamps.push(red.db_now()) }
+            destroy_score(db, score.id, now)?
         } else {
-            let stamp = (score.updated_at ?? "").clone()
-            if value != score.value || comments != score.comments || good != score.good || bad != score.bad {
-                stamp = red.db_now()
-                let _ = sql.exec("UPDATE scores SET value = ?, comments = ?, good = ?, bad = ?, updated_at = ? WHERE id = ?",
-                    [opt_text(value), opt_text(comments), opt_text(good), opt_text(bad), sql.text(stamp), sql.int(score.id)])?
-            }
-            if has_data { stamps.push(stamp) }
+            let was = ScoreValues { value: score.value.clone(), good: score.good.clone(), bad: score.bad.clone(), comments: score.comments.clone() }
+            let _ = save_score(db, score.id, .None, was, now, score.updated_at.clone() ?? "")?
         }
         succeeded.push((heat, slot))
     }
 
-    Batch { succeeded, failed, stamps }
+    Batch { succeeded, failed }
 }
 
-priv fn opt_text(v: Option<str>) -> sql.Val {
-    match v { .Some(s) => sql.text(s), .None => sql.null() }
-}
 
 test "leading integers as Ruby's to_i reads them" {
     assert leading_integer("12") == 12
     assert leading_integer("12abc") == 12
     assert leading_integer("") == 0
     assert leading_integer("abc") == 0
-    assert time_to_s("2026-12-24 14:13:07.618273") == "2026-12-24 14:13:07 UTC"
 }
 
 // ---- scoring one heat at a time -----------------------------------------------------------------
@@ -322,7 +294,7 @@ priv fn has_key(body: std.json.Value, key: str) -> bool {
 }
 
 /// `Score.find_or_create_by`, with `heat_id` and either `slot` or `person_id`.
-priv fn find_or_create(judge: i64, heat: i64, slot: Option<i64>, person: Option<i64>) -> ScoreRow needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+priv fn find_or_create(db: str, judge: i64, heat: i64, slot: Option<i64>, person: Option<i64>) -> ScoreRow needs { red.Cable, sql.Db, std.sys.Clock } fails { sql.Error } {
     let by_person = person is .Some
     let key = if by_person { person } else { slot }
     let column = if by_person { "person_id" } else { "slot" }
@@ -333,11 +305,10 @@ priv fn find_or_create(judge: i64, heat: i64, slot: Option<i64>, person: Option<
         """, [sql.int(judge), sql.int(heat), opt_int(key)])?
     if found.len() > 0 { return found[0].clone() }
     let now = red.db_now()
-    let row = sql.returning_one<NewId>(
-        "INSERT INTO scores (judge_id, heat_id, slot, person_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
-        [sql.int(judge), sql.int(heat), opt_int(if by_person { .None } else { slot }), opt_int(person), sql.text(now.clone()), sql.text(now.clone())])?
+    let key = ScoreKey { heat_id: .Some(heat), slot: if by_person { .None } else { slot }, person_id: person }
+    let id = create_score(db, .None, judge, key, no_values(), now)?
     ScoreRow {
-        id: row.id, heat_id: .Some(heat), judge_id: judge, person_id: person, value: .None, good: .None, bad: .None,
+        id, heat_id: .Some(heat), judge_id: judge, person_id: person, value: .None, good: .None, bad: .None,
         comments: .None, slot: if by_person { .None } else { slot }, created_at: .Some(now.clone()), updated_at: .Some(now),
     }
 }
@@ -348,7 +319,7 @@ priv fn opt_int(v: Option<i64>) -> sql.Val {
 
 /// The score `post` and `post_feedback` change: this heat's, or with category scoring the
 /// student's score for the heat's category.
-priv fn target(judge: i64, body: std.json.Value, event: ScoringEvent) -> (Target, Option<ListedHeat>) needs { sql.Db, std.sys.Clock } fails { sql.Error, std.NotFound } {
+priv fn target(db: str, judge: i64, body: std.json.Value, event: ScoringEvent) -> (Target, Option<ListedHeat>) needs { red.Cable, sql.Db, std.sys.Clock } fails { sql.Error, std.NotFound } {
     let heat_id = match member(body, "heat") { .Some(v) => ruby_to_i(v), .None => 0 }
     let heat = heat_by_id(heat_id)? ?? fail std.NotFound {}
     let slot: Option<i64> = match member(body, "slot") { .Some(v) => .Some(ruby_to_i(v)), .None => .None }
@@ -366,7 +337,7 @@ priv fn target(judge: i64, body: std.json.Value, event: ScoringEvent) -> (Target
         }
     }
     let .Some(cat) = category else {
-        return (Target.Score { score: find_or_create(judge, heat.id, slot, .None)? }, .Some(heat))
+        return (Target.Score { score: find_or_create(db, judge, heat.id, slot, .None)? }, .Some(heat))
     }
     let student: Option<i64> = if truthy(member(body, "student_id")) {
         let id = ruby_to_i(member(body, "student_id") ?? std.json.Value.Null)
@@ -382,7 +353,7 @@ priv fn target(judge: i64, body: std.json.Value, event: ScoringEvent) -> (Target
         w.end_object()
         return (Target.Refused { response: json_response(422, w.finish()) }, .Some(heat))
     }
-    (Target.Score { score: find_or_create(judge, -cat, .None, .Some(person))? }, .Some(heat))
+    (Target.Score { score: find_or_create(db, judge, -cat, .None, .Some(person))? }, .Some(heat))
 }
 
 priv fn json_response(status: u16, body: str) -> http.Response {
@@ -396,28 +367,25 @@ priv fn score_json(s: ScoreRow) -> http.Response {
     json_response(200, w.finish())
 }
 
-/// `score.save`: write what changed, with the time, then tell the live-scores pages if there is
-/// anything in it. Returns the score as saved.
+/// `score.save`. Returns the score as saved.
 priv fn save(was: ScoreRow, now: ScoreRow, db: str) -> ScoreRow needs { red.Cable, sql.Db, std.sys.Clock } fails { sql.Error } {
     let out = now.clone()
-    if now.value != was.value || now.comments != was.comments || now.good != was.good || now.bad != was.bad {
-        let stamp = red.db_now()
-        let _ = sql.exec("UPDATE scores SET value = ?, comments = ?, good = ?, bad = ?, updated_at = ? WHERE id = ?",
-            [opt_text(now.value), opt_text(now.comments), opt_text(now.good), opt_text(now.bad), sql.text(stamp.clone()), sql.int(now.id)])?
-        out.updated_at = .Some(stamp)
-    }
-    if has_data(out) { broadcast_update(db, out.updated_at ?? "") }
+    out.updated_at = .Some(save_score(db, now.id, .None, values_of(was), values_of(now), was.updated_at.clone() ?? "")?.updated_at)
     out
 }
-
-priv fn has_data(s: ScoreRow) -> bool { s.value is .Some || s.comments is .Some || s.good is .Some || s.bad is .Some }
 
 /// `keep ? score.save : score.delete`: `delete` skips the callbacks, so no broadcast.
 priv fn save_or_delete(keep: bool, was: ScoreRow, now: ScoreRow, db: str) -> ScoreRow needs { red.Cable, sql.Db, std.sys.Clock } fails { sql.Error } {
     if keep { return save(was, now, db)? }
-    let _ = sql.exec("DELETE FROM scores WHERE id = ?", [sql.int(now.id)])?
+    delete_score(now.id)?
     now.clone()
 }
+
+priv fn values_of(s: ScoreRow) -> ScoreValues {
+    ScoreValues { value: s.value.clone(), good: s.good.clone(), bad: s.bad.clone(), comments: s.comments.clone() }
+}
+
+priv fn no_values() -> ScoreValues { ScoreValues { value: .None, good: .None, bad: .None, comments: .None } }
 
 priv fn scoring_event() -> ScoringEvent needs { sql.Db } fails { sql.Error, std.NotFound } {
     let rows = sql.query_as<ScoringEvent>("SELECT assign_judges, student_judge_assignments, solo_scoring FROM events LIMIT 1", [])?
@@ -437,16 +405,18 @@ pub fn post_score(c: red.Context, db: str) -> http.Response needs { red.Cable, s
     let judge = request_judge(c)?
     let body: std.json.Value = std.json.decode<std.json.Value>(c.body()) ?? std.json.Value.Null
     let event = scoring_event()?
-    sql.tx_write(|mut t: sql.Tx| -> http.Response {
-        let id: u64 = t.id()
-        provide { sql.InTx(id) } {
-            post_in(judge, body, event, db)?
-        }
-    })?
+    provide { red.Cable.Held } {
+        sql.tx_write(|mut t: sql.Tx| -> http.Response {
+            let id: u64 = t.id()
+            provide { sql.InTx(id) } {
+                post_in(judge, body, event, db)?
+            }
+        })?
+    }
 }
 
 priv fn post_in(judge: i64, body: std.json.Value, event: ScoringEvent, db: str) -> http.Response needs { red.Cable, sql.Db, std.sys.Clock } fails { sql.Error, std.NotFound } {
-    let found = target(judge, body, event)?
+    let found = target(db, judge, body, event)?
     let heat = found.1 ?? fail std.NotFound {}
     let was = match found.0 {
         .Refused { response } => return response,
@@ -475,9 +445,7 @@ priv fn post_in(judge: i64, body: std.json.Value, event: ScoringEvent, db: str) 
         }
         return score_json(save(was, score, db)?)
     }
-    // `score.destroy`, whose callback broadcasts if the score had anything in it.
-    let _ = sql.exec("DELETE FROM scores WHERE id = ?", [sql.int(score.id)])?
-    if has_data(score) { broadcast_update(db, red.db_now()) }
+    destroy_score(db, score.id, values_of(score))?
     score_json(score)
 }
 
@@ -550,16 +518,18 @@ pub fn post_feedback(c: red.Context, db: str) -> http.Response needs { red.Cable
     let judge = request_judge(c)?
     let body: std.json.Value = std.json.decode<std.json.Value>(c.body()) ?? std.json.Value.Null
     let event = scoring_event()?
-    sql.tx_write(|mut t: sql.Tx| -> http.Response {
-        let id: u64 = t.id()
-        provide { sql.InTx(id) } {
-            feedback_in(judge, body, event, db)?
-        }
-    })?
+    provide { red.Cable.Held } {
+        sql.tx_write(|mut t: sql.Tx| -> http.Response {
+            let id: u64 = t.id()
+            provide { sql.InTx(id) } {
+                feedback_in(judge, body, event, db)?
+            }
+        })?
+    }
 }
 
 priv fn feedback_in(judge: i64, body: std.json.Value, event: ScoringEvent, db: str) -> http.Response needs { red.Cable, sql.Db, std.sys.Clock } fails { sql.Error, std.NotFound } {
-    let found = target(judge, body, event)?
+    let found = target(db, judge, body, event)?
     let was = match found.0 {
         .Refused { response } => return response,
         .Score { score } => score,

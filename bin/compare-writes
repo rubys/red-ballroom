@@ -20,10 +20,13 @@ require 'fileutils'
 require 'optparse'
 require 'socket'
 require 'tmpdir'
+require_relative 'broadcasts'
 
 here = File.expand_path('..', __dir__)
 showcase = ENV.fetch('SHOWCASE', File.expand_path('~/git/showcase'))
 binary = ENV.fetch('BLOOD_SHOWCASE', File.join(here, 'bin', 'showcase'))
+# Broadcasts are compared natively: through the WebAssembly, the upload sends them.
+compare_broadcasts = File.basename(binary) != 'showcase-wasm'
 out = File.join(Dir.tmpdir, 'showcase-compare-writes')
 OptionParser.new { |o| o.on('--out DIR') { |d| out = d } }.parse!
 abort "usage: bin/compare-writes [--out DIR] DATABASE..." if ARGV.empty?
@@ -213,12 +216,23 @@ ARGV.each do |original|
   50.times { break if (TCPSocket.new('127.0.0.1', port).close rescue nil) || false; sleep 0.05 }
 
   failures = []
+  blood_log = File.join(work, "#{name}.blood.log")
   begin
     requests.each_with_index do |(path, body), i|
       totals['requests'] += 1
+      seen = File.size?(blood_log).to_i
       res = Net::HTTP.post(URI("http://127.0.0.1:#{port}#{path}"), body,
         'Content-Type' => 'application/json', 'Sec-Fetch-Site' => 'same-origin', 'Host' => 'showcase.test')
       theirs = rails[i]
+      # The live updates the request sent, as [stream, action, target], in order. Through the
+      # WebAssembly they come from the upload that follows instead, so only natively.
+      if compare_broadcasts
+        sent = Broadcasts.sent(blood_log, seen)
+        expected = Broadcasts.unsuffixed(theirs['broadcasts'])
+        if sent != expected
+          failures << "#{path} #{i}: broadcasts #{sent.inspect} vs Rails #{expected.inspect}"
+        end
+      end
       if res.code.to_i != theirs['status']
         failures << "#{path} #{i}: status #{res.code} vs Rails #{theirs['status']}"
         next

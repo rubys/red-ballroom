@@ -417,7 +417,7 @@ priv struct JudgeRow { id: i64, sort: Option<str>, show_assignments: str }
 
 /// What `apply_offline_changes` did: how many scores changed, the conflicts as JSON, and whether
 /// any score saved or deleted had a value, as showcase tells its live-scores pages only then.
-pub struct Applied { count: i64, conflicts: Vec<Conflict>, notify: bool }
+pub struct Applied { count: i64, conflicts: Vec<Conflict> }
 
 /// A score someone else changed or deleted since the judge's copy was made.
 @derive(std.Json, Eq, Show)
@@ -431,10 +431,6 @@ priv struct Uploaded { changed: i64, conflicts: Vec<Conflict> }
 @derive(std.Json)
 priv struct Refused { error: str }
 
-priv fn has_value(value: Option<str>, good: Option<str>, bad: Option<str>, comments: Option<str>) -> bool {
-    value.is_some() || good.is_some() || bad.is_some() || comments.is_some()
-}
-
 /// Applies changes `offline_changes` wrote, for `judge`, at `now`: a known score by its id, a new
 /// one by judge, heat, slot and student (the first such, as Rails finds it), a cleared one deleted.
 /// Values are set, never toggled, so applying the same changes twice is harmless; scores not named
@@ -442,18 +438,19 @@ priv fn has_value(value: Option<str>, good: Option<str>, bad: Option<str>, comme
 /// since the judge's copy was made: a score changed to something other than the judge's values, a
 /// cleared one changed at all, or one deleted. `changes` is taken as `offline_changes_problem`
 /// found it.
-pub fn apply_offline_changes(judge: i64, changes: OfflineChanges, now: str) -> Applied needs { sql.Db } fails { sql.Error } {
-    sql.tx_write(|mut tx: sql.Tx| -> Applied {
-        let id: u64 = tx.id()
-        provide { sql.InTx(id) } { apply_in(judge, changes, now)? }
-    })?
+pub fn apply_offline_changes(db: str, judge: i64, changes: OfflineChanges, now: str) -> Applied needs { red.Cable, sql.Db, std.sys.Clock } fails { sql.Error } {
+    provide { red.Cable.Held } {
+        sql.tx_write(|mut tx: sql.Tx| -> Applied {
+            let id: u64 = tx.id()
+            provide { sql.InTx(id) } { apply_in(db, judge, changes, now)? }
+        })?
+    }
 }
 
 /// `apply_offline_changes`' work, inside its transaction.
-priv fn apply_in(judge: i64, changes: OfflineChanges, now: str) -> Applied needs { sql.Db } fails { sql.Error } {
+priv fn apply_in(db: str, judge: i64, changes: OfflineChanges, now: str) -> Applied needs { red.Cable, sql.Db, std.sys.Clock } fails { sql.Error } {
     let conflicts: Vec<Conflict> = []
     let count = 0i64
-    let notify = false
     let fields = "SELECT id, judge_id, updated_at, heat_id, slot, person_id, value, good, bad, comments FROM scores"
     for c in changes.scores.clone() ?? [] {
         let base = c.base_updated_at.clone()
@@ -493,10 +490,10 @@ priv fn apply_in(judge: i64, changes: OfflineChanges, now: str) -> Applied needs
                     if stale {
                         conflicts.push(Conflict { id: h.id, reason: "changed" })
                     }
-                    let _ = sql.exec("UPDATE scores SET heat_id = ?, slot = ?, person_id = ?, value = ?, good = ?, bad = ?, comments = ?, updated_at = ? WHERE id = ?",
-                        [heat.to_val()?, slot.to_val()?, person.to_val()?, value.to_val()?, good.to_val()?, bad.to_val()?, comments.to_val()?, sql.text(now), sql.int(h.id)])?
+                    let was = ScoreValues { value: h.value.clone(), good: h.good.clone(), bad: h.bad.clone(), comments: h.comments.clone() }
+                    let key = ScoreKey { heat_id: heat, slot, person_id: person }
+                    let _ = save_score(db, h.id, .Some(key), was, ScoreValues { value, good, bad, comments }, h.updated_at.clone())?
                     count = count + 1
-                    if has_value(value, good, bad, comments) { notify = true }
                 }
             },
             .None => {
@@ -505,10 +502,9 @@ priv fn apply_in(judge: i64, changes: OfflineChanges, now: str) -> Applied needs
                 let seq = sql.scalar_opt<i64>("SELECT seq FROM sqlite_sequence WHERE name = 'scores'", [])? ?? 0
                 let local = c.local_id
                 let keep: Option<i64> = match local { .Some(n) if n > seq => .Some(n), _ => .None }
-                let _ = sql.exec("INSERT INTO scores (id, judge_id, heat_id, slot, person_id, value, good, bad, comments, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    [keep.to_val()?, sql.int(judge), heat.to_val()?, slot.to_val()?, person.to_val()?, value.to_val()?, good.to_val()?, bad.to_val()?, comments.to_val()?, sql.text(now), sql.text(now)])?
+                let key = ScoreKey { heat_id: heat, slot, person_id: person }
+                let _ = create_score(db, keep, judge, key, ScoreValues { value, good, bad, comments }, now)?
                 count = count + 1
-                if has_value(value, good, bad, comments) { notify = true }
             },
         }
     }
@@ -520,9 +516,8 @@ priv fn apply_in(judge: i64, changes: OfflineChanges, now: str) -> Applied needs
         if base.is_some() && base != .Some(h.updated_at.clone()) {
             conflicts.push(Conflict { id: sid, reason: "changed" })
         }
-        let _ = sql.exec("DELETE FROM scores WHERE id = ?", [sql.int(sid)])?
+        destroy_score(db, sid, ScoreValues { value: h.value.clone(), good: h.good.clone(), bad: h.bad.clone(), comments: h.comments.clone() })?
         count = count + 1
-        if has_value(h.value, h.good, h.bad, h.comments) { notify = true }
     }
     match changes.settings.clone() {
         .Some(st) => {
@@ -542,7 +537,7 @@ priv fn apply_in(judge: i64, changes: OfflineChanges, now: str) -> Applied needs
         },
         .None => (),
     }
-    Applied { count, conflicts, notify }
+    Applied { count, conflicts }
 }
 
 /// `POST /offline/{judge}/changes`: what a judge changed in their own browser, as
@@ -558,7 +553,6 @@ pub fn offline_upload(c: red.Context, db: str) -> http.Response needs { red.Cabl
     // The checks above leave only what this refuses: a key given twice.
     let changes = match try { c.decode<OfflineChanges>()? } { .Ok(v) => v, .Err(a) => return a.answer }
     let now = red.db_now()
-    let done = apply_offline_changes(judge, changes, now)?
-    if done.notify { broadcast_update(db, now) }
+    let done = apply_offline_changes(db, judge, changes, now)?
     http.Response.json(200, Uploaded { changed: done.count, conflicts: done.conflicts }).with_header("Cache-Control", "no-store")
 }

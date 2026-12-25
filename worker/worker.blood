@@ -186,7 +186,7 @@ pub fn rb_apply(handle: u64, now_ns: u64, changes: [u8]) -> u32 {
         std.sys.VolumeSwap.swap(mut s.volume)
         let r: bool = match parsed {
             .None => false,
-            .Some(v) => match try { provide { sql.sqlite.Open(DATABASE, .{}) } { showcase.apply_offline_changes(judge, v, red.db_now())? } } {
+            .Some(v) => match try { provide { sql.sqlite.Open(DATABASE, .{}), NoCable } { showcase.apply_offline_changes("", judge, v, red.db_now())? } } {
                 .Ok(_) => true,
                 .Err(_) => false,
             },

@@ -19,6 +19,7 @@ require 'json'
 require 'net/http'
 require 'fileutils'
 require 'optparse'
+require_relative 'broadcasts'
 require 'socket'
 require 'tmpdir'
 
@@ -156,8 +157,10 @@ ARGV.each do |original|
 
   port = free_port
   dir = Dir.mktmpdir('showcase-run')
-  pid = spawn({ 'DATABASE' => blood_db, 'PORT' => port.to_s, 'RAILS_APP_DB' => name, 'SHOWCASE_HEAD' => '/nonexistent' },
-    binary, chdir: dir, out: File::NULL, err: File.join(work, "#{name}.blood.log"))
+  blood_log = File.join(work, "#{name}.blood.log")
+  pid = spawn({ 'DATABASE' => blood_db, 'PORT' => port.to_s, 'RAILS_APP_DB' => name, 'SHOWCASE_HEAD' => '/nonexistent',
+    'RED_BALLROOM_COMPARE' => 'offline' },
+    binary, chdir: dir, out: File::NULL, err: blood_log)
   50.times { break if (TCPSocket.new('127.0.0.1', port).close rescue nil) || false; sleep 0.05 }
 
   failures = []
@@ -192,6 +195,7 @@ ARGV.each do |original|
     posts.zip(rails['posts']).each_with_index do |(post, theirs), i|
       totals['uploads'] += 1
       body = post.key?('raw') ? post['raw'] : JSON.generate(post['body'])
+      seen = File.size?(blood_log).to_i
       res = http.post("/offline/#{post['judge']}/changes", body,
         'Content-Type' => 'application/json', 'Sec-Fetch-Site' => 'same-origin', 'Host' => 'showcase.test')
       expected = i < accepted.length ? 200 : 422
@@ -202,6 +206,10 @@ ARGV.each do |original|
       elsif (JSON.parse(theirs['body']) rescue theirs['body']) != (JSON.parse(res.body) rescue res.body)
         failures << "post #{i}: Rails #{theirs['body'][0, 300]}\n    Blood #{res.body[0, 300]}"
       end
+      # The live updates each upload sent, from its scores' callbacks.
+      sent = Broadcasts.sent(blood_log, seen)
+      made = Broadcasts.unsuffixed(theirs['broadcasts'])
+      failures << "post #{i}: broadcasts #{sent.length} #{sent.first.inspect} vs Rails #{made.length} #{made.first.inspect}" if sent != made
     end
   rescue => e
     failures << "#{e.class}: #{e.message}"

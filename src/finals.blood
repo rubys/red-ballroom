@@ -190,47 +190,39 @@ priv fn dance_order(data: AgendaData, dance: i64) -> i64 {
 }
 
 /// Keeps what opening a final changed: in the database, unless being compared with Rails pages
-/// (whose requests are rolled back), and in `scores`, which the rest of the page reads. Each
-/// change's time goes in `stamps`, for the live-scores pages to hear about, as Rails' callbacks
-/// tell them.
-pub fn keep_ranks(s: Settings, scores: Vec<ScoreRow>, judge: i64, slot: Option<i64>, changes: RankChanges, mut stamps: Vec<str>) -> Vec<ScoreRow> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+/// (whose requests are rolled back), and in `scores`, which the rest of the page reads. What the
+/// database keeps, the live-scores pages hear about, from the score's callbacks.
+pub fn keep_ranks(s: Settings, scores: Vec<ScoreRow>, judge: i64, slot: Option<i64>, changes: RankChanges) -> Vec<ScoreRow> needs { red.Cable, sql.Db, std.sys.Clock } fails { sql.Error } {
     let out: Vec<ScoreRow> = []
     let next_id = 1i64
     for r in scores { if r.id >= next_id { next_id = r.id + 1 } }
     for r in scores {
         if changes.removed.any({ id => id == r.id }) {
-            if s.keep_ranks { let _ = sql.exec("DELETE FROM scores WHERE id = ?", [sql.int(r.id)])? }
-            if r.value is .Some || r.comments is .Some || r.good is .Some || r.bad is .Some { stamps.push(red.db_now()) }
+            if s.keep_ranks { destroy_score(s.db, r.id, values_of(r))? }
             continue
         }
         let row = r.clone()
         for u in changes.updated {
             if u.0 == r.id {
-                let now = red.db_now()
-                if s.keep_ranks {
-                    let _ = sql.exec("UPDATE scores SET value = ?, updated_at = ? WHERE id = ?", [sql.text(u.1), sql.text(now), sql.int(r.id)])?
-                }
                 row.value = .Some(u.1.clone())
-                row.updated_at = .Some(now.clone())
-                stamps.push(now)
+                row.updated_at = .Some(if s.keep_ranks {
+                    save_score(s.db, r.id, .None, values_of(r), values_of(row), r.updated_at ?? "")?.updated_at
+                } else { red.db_now() })
             }
         }
         out.push(row)
     }
     for c in changes.created {
         let now = red.db_now()
-        let slot_val = match slot { .Some(v) => sql.int(v), .None => sql.null() }
         let id = if !s.keep_ranks { next_id } else {
-            sql.returning_one<NewId>(
-                "INSERT INTO scores (judge_id, heat_id, slot, value, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
-                [sql.int(judge), sql.int(c.0), slot_val, sql.text(c.1), sql.text(now), sql.text(now)])?.id
+            let values = ScoreValues { value: .Some(c.1.clone()), good: .None, bad: .None, comments: .None }
+            create_score(s.db, .None, judge, ScoreKey { heat_id: .Some(c.0), slot, person_id: .None }, values, now)?
         }
         next_id = id + 1
         out.push(ScoreRow {
             id, heat_id: .Some(c.0), judge_id: judge, person_id: .None, value: .Some(c.1.clone()),
             good: .None, bad: .None, comments: .None, slot, created_at: .Some(now.clone()), updated_at: .Some(now.clone()),
         })
-        stamps.push(now)
     }
     out
 }
@@ -240,10 +232,9 @@ pub fn keep_ranks(s: Settings, scores: Vec<ScoreRow>, judge: i64, slot: Option<i
 @derive(sql.Row, Eq, Show)
 priv struct RankHeat { id: i64, number: Option<f64>, dance_id: Option<i64> }
 
-/// What a drag changed, and what to draw after it.
+/// What to draw after a drag.
 priv struct Reranked {
     view: RankView,
-    stamps: Vec<str>,
 }
 
 /// `POST /scores/:judge/update-rank`, `scores#update_rank`: the couple in heat `source` was dropped
@@ -264,18 +255,19 @@ pub fn update_rank(c: red.Context, s: Settings) -> http.Response needs { red.Cab
     let .Some(f) = from.clone() else { return http.Response.text(501, "Not yet: update-rank from no heat (Rails ranks the unscheduled heats)") }
     let number = f.number ?? 0.0
     let seed = std.sys.Clock.wall().ns.to_u64()
-    let done = sql.tx_write(|mut tx: sql.Tx| -> Reranked {
-        let id: u64 = tx.id()
-        provide { sql.InTx(id) } {
-            rerank(s, judge, slot, number, f.clone(), target, seed)?
-        }
-    })?
-    if s.keep_ranks { for stamp in done.stamps { broadcast_update(s.db, stamp) } }
+    let done = provide { red.Cable.Held } {
+        sql.tx_write(|mut tx: sql.Tx| -> Reranked {
+            let id: u64 = tx.id()
+            provide { sql.InTx(id) } {
+                rerank(s, judge, slot, number, f.clone(), target, seed)?
+            }
+        })?
+    }
     let view = red.turbo_stream("replace", "rank-heat-container", rank_heat(s, done.view, html.empty()))
     http.Response.html(200, view).with_content_type("text/vnd.turbo-stream.html; charset=utf-8")
 }
 
-priv fn rerank(s: Settings, judge: i64, slot: Option<i64>, number: f64, from: RankHeat, target: i64, seed: u64) -> Reranked needs { sql.Db, std.sys.Clock } fails { sql.Error, std.NotFound } {
+priv fn rerank(s: Settings, judge: i64, slot: Option<i64>, number: f64, from: RankHeat, target: i64, seed: u64) -> Reranked needs { red.Cable, sql.Db, std.sys.Clock } fails { sql.Error, std.NotFound } {
     let event = heat_event()?
     let listed = listed_heats()?
     let heats = listed.filter({ h => h.number == number })
@@ -286,8 +278,7 @@ priv fn rerank(s: Settings, judge: i64, slot: Option<i64>, number: f64, from: Ra
     let heat_length = parent_heat_length(data, multis, dance_id)
     let changes = RankChanges { removed: [], updated: [], created: [] }
     let order = final_order(t, data, heats, judge, slot, heat_length, s.deal_in_order, seed, mut changes)?
-    let stamps: Vec<str> = []
-    t.scores = keep_ranks(s, t.scores, judge, slot, changes, mut stamps)?
+    t.scores = keep_ranks(s, t.scores, judge, slot, changes)?
 
     // Each score's id, heat and rank, in rank order; with packed splits, only the dragged one's.
     let scores: Vec<(i64, i64, i64)> = []
@@ -321,17 +312,15 @@ priv fn rerank(s: Settings, judge: i64, slot: Option<i64>, number: f64, from: Ra
             let value = "$rank"
             for j in 0..t.scores.len() {
                 if t.scores[j].id != affected[i].0 { continue }
-                let row = t.scores[j].clone()
+                let was = t.scores[j].clone()
+                let row = was.clone()
+                row.value = .Some(value.clone())
                 // `update!` writes only a change, but its callback tells the live-scores pages either way.
-                if row.value != .Some(value.clone()) {
-                    let now = red.db_now()
-                    if s.keep_ranks {
-                        let _ = sql.exec("UPDATE scores SET value = ?, updated_at = ? WHERE id = ?", [sql.text(value), sql.text(now), sql.int(row.id)])?
-                    }
-                    row.value = .Some(value.clone())
-                    row.updated_at = .Some(now)
+                if s.keep_ranks {
+                    row.updated_at = .Some(save_score(s.db, row.id, .None, values_of(was), values_of(row), was.updated_at.clone() ?? "")?.updated_at)
+                } else if was.value != row.value {
+                    row.updated_at = .Some(red.db_now())
                 }
-                stamps.push(opt(row.updated_at.clone()))
                 t.scores[j] = row
             }
             for j in 0..scores.len() { if scores[j].0 == affected[i].0 { scores[j] = (scores[j].0, scores[j].1, rank) } }
@@ -349,7 +338,7 @@ priv fn rerank(s: Settings, judge: i64, slot: Option<i64>, number: f64, from: Ra
     if packed {
         let again = RankChanges { removed: [], updated: [], created: [] }
         let order2 = final_order(t, data, heats, judge, slot, heat_length, s.deal_in_order, seed, mut again)?
-        t.scores = keep_ranks(s, t.scores, judge, slot, again, mut stamps)?
+        t.scores = keep_ranks(s, t.scores, judge, slot, again)?
         for sp in order2.splits {
             let members = order2.called.filter({ h => h.dance_id == .Some(sp.0) })
             members.sort_by { a, b => first_rank(t.scores, judge, a.id, slot).cmp(first_rank(t.scores, judge, b.id, slot)) }
@@ -363,7 +352,6 @@ priv fn rerank(s: Settings, judge: i64, slot: Option<i64>, number: f64, from: Ra
     if !packed { for h in subjects { ranks.push(rank_row(t, data, event, h, combine)?) } }
     Reranked {
         view: RankView { judge, slot, lead_follow: event.column_order == .Some(1), ranks, splits },
-        stamps,
     }
 }
 

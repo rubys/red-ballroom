@@ -77,6 +77,19 @@ posts sequences of scores to Rails and to this app, each on its own copy, and co
 and the scores tables. All 50 events in a sample match, 1,416 requests including category scoring
 and four-part solo marks.
 
+Every write to `scores` goes through `src/score.blood`. `create_score`, `save_score` and
+`destroy_score` run showcase's `Score` callbacks, `after_save` and `before_destroy`, which tell
+the live-scores pages when a score that holds anything changes. Their `needs { red.Cable }` shows
+up in the signature of every handler that writes a score, so no handler has to remember to
+broadcast. Inside a transaction, Blood Red's `red.Cable.Held` keeps the broadcasts until it
+commits and drops them on a rollback, as Rails does by queueing them. Traits can't declare
+`needs`, and a block can't take services from where it's called
+([blood#2557](https://github.com/anomalyco/blood/issues/2557)), so the callbacks are named
+functions that the write functions call. `bin/compare-writes` and `bin/compare-offline` check
+each request's broadcasts (stream, action and target, in order) against what Rails asked
+turbo_cable to send. Only the native run checks them: through the WebAssembly, the broadcasts go
+out when the changes are uploaded.
+
 In a browser (headless Chrome), a judge enters a mark online, then another offline. The second
 waits in the app, which says "Offline - score queued", until the connection returns and it is
 uploaded. Rails and this app behave the same, step for step.
@@ -171,8 +184,8 @@ sent twice. This branch keeps the app and the worker and changes what moves betw
 - **Uploads are checked whole before anything is written.** The judge must be a person; every
   score names all of its seven values, each an integer or a string as its column is, or null; a
   category score names its student. Otherwise the answer is 422 with the reason, and nothing
-  changes. The live-scores pages hear about an upload only if a score saved or deleted had a
-  value, as Rails' callbacks do.
+  changes. Each score saved or deleted goes through the score's callbacks, so the live-scores
+  pages hear of each one that holds a value, as Rails does with `save!` and `destroy!`.
 - **One format, both ways.** The changes the worker keeps are the changes it posts, and the same
   Blood function applies them: in the worker after a cold start, on the server after an upload.
 - **The judge's own settings ride along.** The heat list's sort order and assignment display are

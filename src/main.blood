@@ -8,13 +8,24 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, std.NotFou
         let settings = Settings.from_env(config.database)?
         let hub = red.CableHub.turbo_cable()
         defer hub.release()
-        provide { std.tasks.Tasks = std.tasks.PoolTasks, sql.sqlite.Open(config.database, busy_ms: 5_000), red.Cable.Live(hub), Showcase(settings), red.App } {
+        let echo = std.sys.Env.var("RED_BALLROOM_COMPARE") is .Some
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, sql.sqlite.Open(config.database, busy_ms: 5_000), red.Cable.Live(hub), BroadcastEcho(echo), Showcase(settings), red.App } {
             // showcase keeps a rollback journal, and sets it each time Rails connects; `Open` makes
             // the file WAL, which locks Rails out (blood#4261). Put showcase's settings back.
             sql.exec_script("PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL")?
             red.serve(config, hub)?
         }
     }
+}
+
+/// Live updates as `red.Cable.Live` sends them, and, when `on` (for the comparisons), each also
+/// written to standard error as one line: `broadcast <topic> <message as JSON>`.
+pub layer BroadcastEcho(on: bool): red.Cable needs { red.Cable, std.sys.Stdio } {
+    fn broadcast(topic: str, message: str) {
+        if on { std.sys.Stdio.eprintln("broadcast $topic ${std.json.encode(message)}") }
+        red.Cable.broadcast(topic, message)
+    }
+    ..
 }
 
 /// What showcase reads from its environment.

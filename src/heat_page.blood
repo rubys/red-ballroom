@@ -316,9 +316,7 @@ pub fn heat_page(c: red.Context, s: Settings, with_slot: bool) -> http.Response 
     if final {
         let changes = RankChanges { removed: [], updated: [], created: [] }
         let order = final_order(t, data, heats, judge, slot, parent_heat_length(data, multis, dance_id), s.deal_in_order, std.sys.Clock.wall().ns.to_u64(), mut changes)?
-        let stamps: Vec<str> = []
-        t.scores = keep_ranks(s, t.scores, judge, slot, changes, mut stamps)?
-        if s.keep_ranks { for stamp in stamps { broadcast_update(s.db, stamp) } }
+        t.scores = keep_ranks(s, t.scores, judge, slot, changes)?
         ranked = order.ranked
         splits = order.splits
         called = order.called

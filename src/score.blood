@@ -1,0 +1,110 @@
+/// Scores written as showcase's `Score` model writes them. Every change to the `scores` table goes
+/// through [[create_score]], [[save_score]] or [[destroy_score]], so through the model's callbacks,
+/// [[after_score_save]] and [[before_score_destroy]], which tell the live-scores pages. Their
+/// `needs { red.Cable }` is how a caller sees that saving a score broadcasts. Inside a transaction,
+/// put `red.Cable.Held` around it, and the pages hear once it commits.
+namespace showcase
+
+/// What a score holds, which its callbacks look at.
+@derive(Eq, Show)
+pub struct ScoreValues {
+    pub value: Option<str>,
+    pub good: Option<str>,
+    pub bad: Option<str>,
+    pub comments: Option<str>,
+}
+
+/// Anything in it: the callbacks' `score.value || score.comments || score.good || score.bad`.
+pub fn ScoreValues.any(v: ScoreValues) -> bool {
+    v.value is .Some || v.good is .Some || v.bad is .Some || v.comments is .Some
+}
+
+/// The columns that say whose score it is and for what.
+@derive(Eq, Show)
+pub struct ScoreKey {
+    pub heat_id: Option<i64>,
+    pub slot: Option<i64>,
+    pub person_id: Option<i64>,
+}
+
+/// `after_save`: the live-scores pages hear the time the score was saved, if it holds anything.
+pub fn after_score_save(db: str, v: ScoreValues, updated_at: str) needs { red.Cable } {
+    if v.any() { last_score_update(db, updated_at) }
+}
+
+/// `before_destroy`: the live-scores pages hear the time it goes, if it held anything.
+pub fn before_score_destroy(db: str, v: ScoreValues) needs { red.Cable, std.sys.Clock } {
+    if v.any() { last_score_update(db, red.db_now()) }
+}
+
+/// The `scores/last_update` partial, replacing what the live-scores pages refresh on.
+priv fn last_score_update(db: str, stamp: str) needs { red.Cable } {
+    let at = time_to_s(stamp)
+    red.broadcast("live-scores-$db", red.turbo_stream("replace", "last-score-update",
+        html"  <span class=\"hidden\" id=\"last-score-update\">$at</span>\n"))
+}
+
+/// `Time#to_s` for a stored UTC time: `2026-12-24 14:13:07 UTC`.
+priv fn time_to_s(stored: str) -> str {
+    let t = stored.trim()
+    if std.text.len(t) < 19 { return "$t UTC" }
+    "${t[0..19]} UTC"
+}
+
+test "a stored time is shown as Time#to_s" {
+    assert time_to_s("2026-12-24 14:13:07.618273") == "2026-12-24 14:13:07 UTC"
+}
+
+/// `Score.create`: a new score for `judge`, made `now`, with the id `id` if given. Returns its id.
+pub fn create_score(db: str, id: Option<i64>, judge: i64, key: ScoreKey, v: ScoreValues, now: str) -> i64 needs { red.Cable, sql.Db } fails { sql.Error } {
+    let made = sql.returning_one<NewId>(
+        "INSERT INTO scores (id, judge_id, heat_id, slot, person_id, value, good, bad, comments, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+        [id.to_val()?, sql.int(judge), key.heat_id.to_val()?, key.slot.to_val()?, key.person_id.to_val()?,
+            v.value.to_val()?, v.good.to_val()?, v.bad.to_val()?, v.comments.to_val()?, sql.text(now), sql.text(now)])?
+    after_score_save(db, v, now)
+    made.id
+}
+
+/// What [[save_score]] did.
+pub struct Saved {
+    /// Whether anything was written.
+    pub changed: bool,
+    /// The score's time now.
+    pub updated_at: str,
+}
+
+/// `score.save` of score `id`, stored as `was` at `stored_at`, now holding `now` (and, with `key`,
+/// moved to it): written, with the time, only if something changed, but the callback runs either
+/// way, as Rails' does.
+pub fn save_score(db: str, id: i64, key: Option<ScoreKey>, was: ScoreValues, now: ScoreValues, stored_at: str) -> Saved needs { red.Cable, sql.Db, std.sys.Clock } fails { sql.Error } {
+    let saved = Saved { changed: false, updated_at: stored_at.clone() }
+    match key {
+        .Some(k) => {
+            // A move is written whole, as the caller knows what it moves from.
+            saved.updated_at = red.db_now()
+            let _ = sql.exec("UPDATE scores SET heat_id = ?, slot = ?, person_id = ?, value = ?, good = ?, bad = ?, comments = ?, updated_at = ? WHERE id = ?",
+                [k.heat_id.to_val()?, k.slot.to_val()?, k.person_id.to_val()?, now.value.to_val()?, now.good.to_val()?, now.bad.to_val()?,
+                    now.comments.to_val()?, sql.text(saved.updated_at), sql.int(id)])?
+            saved.changed = true
+        },
+        .None => if now != was {
+            saved.updated_at = red.db_now()
+            let _ = sql.exec("UPDATE scores SET value = ?, good = ?, bad = ?, comments = ?, updated_at = ? WHERE id = ?",
+                [now.value.to_val()?, now.good.to_val()?, now.bad.to_val()?, now.comments.to_val()?, sql.text(saved.updated_at), sql.int(id)])?
+            saved.changed = true
+        },
+    }
+    after_score_save(db, now, saved.updated_at)
+    saved
+}
+
+/// `score.destroy`: the callback, then the row.
+pub fn destroy_score(db: str, id: i64, v: ScoreValues) needs { red.Cable, sql.Db, std.sys.Clock } fails { sql.Error } {
+    before_score_destroy(db, v)
+    let _ = sql.exec("DELETE FROM scores WHERE id = ?", [sql.int(id)])?
+}
+
+/// `score.delete`: the row, without the callbacks.
+pub fn delete_score(id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM scores WHERE id = ?", [sql.int(id)])?
+}

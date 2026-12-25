@@ -3,7 +3,7 @@ Package {
     src: "."
     deps: [
         Dep { name: "showcase", source: .Path { path: ".." }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }
-        Dep { name: "red", source: .Git { url: "https://github.com/rubys/blood-red.git", rev: "311e5d293434795fed197ab77219fd6d67ef9d3d", path: "red" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }
+        Dep { name: "red", source: .Git { url: "https://github.com/rubys/blood-red.git", rev: "f7a86cccb16e5d64462fea6baabeb8f726d1ecf8", path: "red" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }

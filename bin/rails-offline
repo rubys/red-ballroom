@@ -6,7 +6,7 @@
 # Once Rails has checked the schema (adding any missing index), the database is copied to COPY,
 # for this app to answer the same requests from. Then GET /offline/JUDGE/data, and each body in
 # CHANGES.json (a list of { judge, body } or { judge, raw }) posted to /offline/judge/changes in turn. OUT.json holds the data's status
-# and body and each post's status and body. (No `require` before Rails boots: it would load gems
+# and body and each post's status, body and broadcasts. (No `require` before Rails boots: it would load gems
 # ahead of showcase's Gemfile.)
 
 showcase, database, copy, out, judge, changes = ARGV
@@ -21,6 +21,8 @@ ActiveRecord::Base.logger = nil
 require_relative 'schema-check'
 SchemaCheck.run(showcase)
 FileUtils.cp(database, copy)
+require_relative 'broadcasts'
+Broadcasts.record!
 
 def call(method, path, body = '')
   code, _headers, rack_body = Rails.application.routes.call(
@@ -31,7 +33,7 @@ def call(method, path, body = '')
   text = +''
   rack_body.each { |part| text << part }
   rack_body.close if rack_body.respond_to?(:close)
-  { 'status' => code, 'body' => text.force_encoding('utf-8') }
+  { 'status' => code, 'body' => text.force_encoding('utf-8'), 'broadcasts' => Broadcasts.take }
 end
 
 result = { 'data' => call('GET', "/offline/#{judge}/data") }
