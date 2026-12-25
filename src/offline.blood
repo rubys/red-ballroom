@@ -183,12 +183,7 @@ pub fn offline_data() -> http.Response needs { sql.Db } fails { sql.Error } {
     }
     w.end_array()
     w.end_object()
-    http.Response {
-        status: 200,
-        content_type: "application/json",
-        headers: "Cache-Control: no-store\r\n",
-        body: .Bytes(w.finish_bytes().into_vec()),
-    }
+    http.Response.bytes(200, w.finish_bytes().into_vec()).with_content_type("application/json").with_header("Cache-Control", "no-store")
 }
 
 /// A JSON value as a column's value: the reverse of `write_val`.
@@ -294,10 +289,13 @@ pub fn load_offline_data(data: std.json.Value, judge: i64, mut step: str) needs 
     })?
 }
 
-@derive(sql.Row, Eq, Show)
-priv struct Changed {
-    id: i64,
-    known: i64,
+/// A score of the judge's as they left it: one from the server, by `id`, or a new one, which
+/// carries the id it has in the judge's copy as `local_id`. `base_updated_at` is the `updated_at`
+/// the change started from. A row of `offline_changes`' query, and JSON both ways.
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct ScoreChange {
+    id: Option<i64>,
+    local_id: Option<i64>,
     base_updated_at: Option<str>,
     heat_id: Option<i64>,
     slot: Option<i64>,
@@ -308,94 +306,31 @@ priv struct Changed {
     comments: Option<str>,
 }
 
-@derive(sql.Row, Eq, Show)
-priv struct Cleared { id: i64, updated_at: str }
+/// A score from the server the judge cleared.
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct ClearedScore { id: i64, base_updated_at: Option<str> }
 
-@derive(sql.Row, Eq, Show)
-priv struct JudgeRow { id: i64, sort: Option<str>, show_assignments: str }
+/// The heat list's sort order and assignment display, from the judge's row.
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct JudgeSettings { sort: Option<str>, show_assignments: Option<str> }
 
-priv fn put_str(mut w: std.json.Writer, v: Option<str>) {
-    match v { .Some(t) => w.str(t), .None => w.null() }
-}
+/// What a judge changed in their copy, as it goes to `POST /offline/{judge}/changes`.
+@derive(std.Json, Eq, Show)
+pub struct OfflineChanges { scores: Option<Vec<ScoreChange>>, cleared: Option<Vec<ClearedScore>>, settings: Option<JudgeSettings> }
 
-priv fn put_int(mut w: std.json.Writer, v: Option<i64>) {
-    match v { .Some(n) => w.i64(n), .None => w.null() }
-}
-
-/// What the judge has changed since the copy was loaded, as JSON: each score of theirs that is new
-/// or differs, as its final values (`id` null for a new one, which carries the id it has here as
-/// `local_id`), each one they cleared, and their settings if those changed. Each change carries the
-/// `updated_at` it started from.
-pub fn offline_changes(judge: i64) -> str needs { sql.Db } fails { sql.Error } {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.key("judge")
-    w.i64(judge)
-    w.key("scores")
-    w.begin_array()
-    let changed = sql.query_as<Changed>(
-        "SELECT s.id, b.id IS NOT NULL AS known, b.updated_at AS base_updated_at, s.heat_id, s.slot, s.person_id, s.value, s.good, s.bad, s.comments FROM scores s LEFT JOIN offline_base_scores b ON b.id = s.id WHERE s.judge_id = ? AND (b.id IS NULL OR s.heat_id IS NOT b.heat_id OR s.slot IS NOT b.slot OR s.person_id IS NOT b.person_id OR s.value IS NOT b.value OR s.good IS NOT b.good OR s.bad IS NOT b.bad OR s.comments IS NOT b.comments) ORDER BY s.id",
+/// What the judge has changed since the copy was loaded: each score of theirs that is new or
+/// differs, as its final values, each one they cleared, and their settings if those changed.
+pub fn offline_changes(judge: i64) -> OfflineChanges needs { sql.Db } fails { sql.Error } {
+    let scores = sql.query_as<ScoreChange>(
+        "SELECT b.id AS id, s.id AS local_id, b.updated_at AS base_updated_at, s.heat_id, s.slot, s.person_id, s.value, s.good, s.bad, s.comments FROM scores s LEFT JOIN offline_base_scores b ON b.id = s.id WHERE s.judge_id = ? AND (b.id IS NULL OR s.heat_id IS NOT b.heat_id OR s.slot IS NOT b.slot OR s.person_id IS NOT b.person_id OR s.value IS NOT b.value OR s.good IS NOT b.good OR s.bad IS NOT b.bad OR s.comments IS NOT b.comments) ORDER BY s.id",
         [sql.int(judge)])?
-    for c in changed {
-        w.begin_object()
-        w.key("id")
-        if c.known != 0 { w.i64(c.id) } else { w.null() }
-        w.key("local_id")
-        w.i64(c.id)
-        w.key("base_updated_at")
-        put_str(mut w, c.base_updated_at)
-        w.key("heat_id")
-        put_int(mut w, c.heat_id)
-        w.key("slot")
-        put_int(mut w, c.slot)
-        w.key("person_id")
-        put_int(mut w, c.person_id)
-        w.key("value")
-        put_str(mut w, c.value)
-        w.key("good")
-        put_str(mut w, c.good)
-        w.key("bad")
-        put_str(mut w, c.bad)
-        w.key("comments")
-        put_str(mut w, c.comments)
-        w.end_object()
-    }
-    w.end_array()
-    w.key("cleared")
-    w.begin_array()
-    let cleared = sql.query_as<Cleared>(
-        "SELECT b.id, b.updated_at FROM offline_base_scores b LEFT JOIN scores s ON s.id = b.id AND s.judge_id = ? WHERE s.id IS NULL ORDER BY b.id",
+    let cleared = sql.query_as<ClearedScore>(
+        "SELECT b.id, b.updated_at AS base_updated_at FROM offline_base_scores b LEFT JOIN scores s ON s.id = b.id AND s.judge_id = ? WHERE s.id IS NULL ORDER BY b.id",
         [sql.int(judge)])?
-    for c in cleared {
-        w.begin_object()
-        w.key("id")
-        w.i64(c.id)
-        w.key("base_updated_at")
-        w.str(c.updated_at)
-        w.end_object()
-    }
-    w.end_array()
-    w.key("settings")
-    let now = sql.query_opt<JudgeRow>("SELECT id, sort, show_assignments FROM judges WHERE person_id = ? ORDER BY id LIMIT 1", [sql.int(judge)])?
-    let was = sql.query_opt<JudgeRow>("SELECT id, sort, show_assignments FROM offline_base_judge", [])?
-    let differs = match (now, was) {
-        (.Some(j), .Some(b)) => b.sort != j.sort || b.show_assignments != j.show_assignments,
-        (.Some(_), .None) => true,
-        _ => false,
-    }
-    match now {
-        .Some(j) if differs => {
-            w.begin_object()
-            w.key("sort")
-            put_str(mut w, j.sort)
-            w.key("show_assignments")
-            w.str(j.show_assignments)
-            w.end_object()
-        },
-        _ => w.null(),
-    }
-    w.end_object()
-    w.finish()
+    let now = sql.query_opt<JudgeSettings>("SELECT sort, show_assignments FROM judges WHERE person_id = ? ORDER BY id LIMIT 1", [sql.int(judge)])?
+    let was = sql.query_opt<JudgeSettings>("SELECT sort, show_assignments FROM offline_base_judge", [])?
+    let settings: Option<JudgeSettings> = if now.is_some() && now != was { now } else { .None }
+    OfflineChanges { scores: .Some(scores), cleared: .Some(cleared), settings }
 }
 
 @derive(sql.Row, Eq, Show)
@@ -495,9 +430,24 @@ priv fn kind_problem(v: Option<std.json.Value>, kind: i64, required: bool, at: s
     ""
 }
 
+@derive(sql.Row, Eq, Show)
+priv struct JudgeRow { id: i64, sort: Option<str>, show_assignments: str }
+
 /// What `apply_offline_changes` did: how many scores changed, the conflicts as JSON, and whether
 /// any score saved or deleted had a value, as showcase tells its live-scores pages only then.
-pub struct Applied { count: i64, conflicts: str, notify: bool }
+pub struct Applied { count: i64, conflicts: Vec<Conflict>, notify: bool }
+
+/// A score someone else changed or deleted since the judge's copy was made.
+@derive(std.Json, Eq, Show)
+pub struct Conflict { id: i64, reason: str }
+
+/// The answer to an upload.
+@derive(std.Json)
+priv struct Uploaded { changed: i64, conflicts: Vec<Conflict> }
+
+/// The answer to an upload refused whole.
+@derive(std.Json)
+priv struct Refused { error: str }
 
 priv fn has_value(value: Option<str>, good: Option<str>, bad: Option<str>, comments: Option<str>) -> bool {
     value.is_some() || good.is_some() || bad.is_some() || comments.is_some()
@@ -510,25 +460,24 @@ priv fn has_value(value: Option<str>, good: Option<str>, bad: Option<str>, comme
 /// since the judge's copy was made: a score changed to something other than the judge's values, a
 /// cleared one changed at all, or one deleted. `changes` is taken as `offline_changes_problem`
 /// found it.
-pub fn apply_offline_changes(judge: i64, changes: std.json.Value, now: str) -> Applied needs { sql.Db } fails { sql.Error } {
-    let conflicts = std.json.Writer.new()
-    conflicts.begin_array()
+pub fn apply_offline_changes(judge: i64, changes: OfflineChanges, now: str) -> Applied needs { sql.Db } fails { sql.Error } {
+    let conflicts: Vec<Conflict> = []
     let count = 0i64
     let notify = false
     let fields = "SELECT id, judge_id, updated_at, heat_id, slot, person_id, value, good, bad, comments FROM scores"
     sql.tx(|mut tx: sql.Tx| -> () {
         let id = tx.id()
-        for c in items(field(changes, "scores")) {
-            let base = json_str(c, "base_updated_at")
-            let heat = json_int(c, "heat_id")
-            let slot = json_int(c, "slot")
-            let person = json_int(c, "person_id")
-            let value = json_str(c, "value")
-            let good = json_str(c, "good")
-            let bad = json_str(c, "bad")
-            let comments = json_str(c, "comments")
+        for c in changes.scores.clone() ?? [] {
+            let base = c.base_updated_at.clone()
+            let heat = c.heat_id
+            let slot = c.slot
+            let person = c.person_id
+            let value = c.value.clone()
+            let good = c.good.clone()
+            let bad = c.bad.clone()
+            let comments = c.comments.clone()
             let stale = false
-            let held: Option<Held> = match json_int(c, "id") {
+            let held: Option<Held> = match c.id {
                 .Some(sid) => {
                     let found = tx.query_opt<Held>(tq("$fields WHERE id = ? AND judge_id = ?", [sql.int(sid), sql.int(judge)]))?
                     match found {
@@ -537,12 +486,7 @@ pub fn apply_offline_changes(judge: i64, changes: std.json.Value, now: str) -> A
                             .Some(h)
                         },
                         .None => {
-                            conflicts.begin_object()
-                            conflicts.key("id")
-                            conflicts.i64(sid)
-                            conflicts.key("reason")
-                            conflicts.str("deleted")
-                            conflicts.end_object()
+                            conflicts.push(Conflict { id: sid, reason: "deleted" })
                             .None
                         },
                     }
@@ -559,12 +503,7 @@ pub fn apply_offline_changes(judge: i64, changes: std.json.Value, now: str) -> A
                     if h.heat_id != heat || h.slot != slot || h.person_id != person || h.value != value || h.good != good || h.bad != bad || h.comments != comments {
                         // Someone else changed it since the judge's copy, to something else.
                         if stale {
-                            conflicts.begin_object()
-                            conflicts.key("id")
-                            conflicts.i64(h.id)
-                            conflicts.key("reason")
-                            conflicts.str("changed")
-                            conflicts.end_object()
+                            conflicts.push(Conflict { id: h.id, reason: "changed" })
                         }
                         let _ = sql.Db.run(sql.TxScope.In(id), sql.BatchKind.Exec,
                             "UPDATE scores SET heat_id = ?, slot = ?, person_id = ?, value = ?, good = ?, bad = ?, comments = ?, updated_at = ? WHERE id = ?",
@@ -577,7 +516,7 @@ pub fn apply_offline_changes(judge: i64, changes: std.json.Value, now: str) -> A
                     // Keep the id the score has in the judge's copy if nothing here has had it yet,
                     // as when nobody else added scores meanwhile.
                     let seq = tx.scalar_opt<i64>(tq("SELECT seq FROM sqlite_sequence WHERE name = 'scores'", []))? ?? 0
-                    let local = json_int(c, "local_id")
+                    let local = c.local_id
                     let keep: Option<i64> = match local { .Some(n) if n > seq => .Some(n), _ => .None }
                     let _ = sql.Db.run(sql.TxScope.In(id), sql.BatchKind.Exec,
                         "INSERT INTO scores (id, judge_id, heat_id, slot, person_id, value, good, bad, comments, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -587,27 +526,22 @@ pub fn apply_offline_changes(judge: i64, changes: std.json.Value, now: str) -> A
                 },
             }
         }
-        for c in items(field(changes, "cleared")) {
-            let sid = json_int(c, "id") ?? continue
+        for c in changes.cleared.clone() ?? [] {
+            let sid = c.id
             let found = tx.query_opt<Held>(tq("$fields WHERE id = ? AND judge_id = ?", [sql.int(sid), sql.int(judge)]))?
             let .Some(h) = found else { continue }
-            let base = json_str(c, "base_updated_at")
+            let base = c.base_updated_at.clone()
             if base.is_some() && base != .Some(h.updated_at.clone()) {
-                conflicts.begin_object()
-                conflicts.key("id")
-                conflicts.i64(sid)
-                conflicts.key("reason")
-                conflicts.str("changed")
-                conflicts.end_object()
+                conflicts.push(Conflict { id: sid, reason: "changed" })
             }
             let _ = sql.Db.run(sql.TxScope.In(id), sql.BatchKind.Exec, "DELETE FROM scores WHERE id = ?", [sql.int(sid)], 0u64)?
             count = count + 1
             if has_value(h.value, h.good, h.bad, h.comments) { notify = true }
         }
-        match field(changes, "settings") {
-            .Some(st) if st.is_object() => {
-                let sort = json_str(st, "sort")
-                let show = json_str(st, "show_assignments") ?? "first"
+        match changes.settings.clone() {
+            .Some(st) => {
+                let sort = st.sort
+                let show = st.show_assignments ?? "first"
                 let row = tx.query_opt<JudgeRow>(tq("SELECT id, sort, show_assignments FROM judges WHERE person_id = ? ORDER BY id LIMIT 1", [sql.int(judge)]))?
                 match row {
                     .Some(j) => if j.sort != sort || j.show_assignments != show {
@@ -622,11 +556,10 @@ pub fn apply_offline_changes(judge: i64, changes: std.json.Value, now: str) -> A
                     },
                 }
             },
-            _ => (),
+            .None => (),
         }
     })?
-    conflicts.end_array()
-    Applied { count, conflicts: conflicts.finish(), notify }
+    Applied { count, conflicts, notify }
 }
 
 /// `POST /offline/{judge}/changes`: what a judge changed in their own browser, as
@@ -638,25 +571,11 @@ pub fn offline_upload(c: red.Context, db: str) -> http.Response needs { red.Cabl
     let person: Option<i64> = if judge > 0 { sql.scalar_opt<i64>("SELECT id FROM people WHERE id = ?", [sql.int(judge)])? } else { .None }
     let body: std.json.Value = std.json.decode<std.json.Value>(c.body()) ?? std.json.Value.Null
     let problem = if person is .None { "there's no judge $judge" } else { offline_changes_problem(body) }
-    if problem != "" {
-        let w = std.json.Writer.new()
-        w.begin_object()
-        w.key("error")
-        w.str(problem)
-        w.end_object()
-        return http.Response { status: 422, content_type: "application/json", headers: "Cache-Control: no-store\r\n", body: .Bytes(w.finish_bytes().into_vec()) }
-    }
+    if problem != "" { return http.Response.json(422, Refused { error: problem }).with_header("Cache-Control", "no-store") }
+    // The checks above leave only what this refuses: a key given twice.
+    let changes = match try { c.decode<OfflineChanges>()? } { .Ok(v) => v, .Err(a) => return a.answer }
     let now = red.db_now()
-    let done = apply_offline_changes(judge, body, now)?
+    let done = apply_offline_changes(judge, changes, now)?
     if done.notify { broadcast_update(db, now) }
-    let count = done.count
-    let conflicts = done.conflicts
-    let out = std.bytes.Bytes.new()
-    out.push_str("{\"changed\":$count,\"conflicts\":$conflicts}")
-    http.Response {
-        status: 200,
-        content_type: "application/json",
-        headers: "Cache-Control: no-store\r\n",
-        body: .Bytes(out.into_vec()),
-    }
+    http.Response.json(200, Uploaded { changed: done.count, conflicts: done.conflicts }).with_header("Cache-Control", "no-store")
 }

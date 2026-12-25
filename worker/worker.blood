@@ -160,7 +160,7 @@ pub fn rb_changes(handle: u64, now_ns: u64) -> u32 {
     let judge = s.judge
     let json: Option<str> = provide { HostClock(now_ns), std.sys.MemFs(), std.sys.Stdio.Null } {
         std.sys.VolumeSwap.swap(mut s.volume)
-        let r: Option<str> = try { provide { sql.sqlite.Open(DATABASE, .{}) } { showcase.offline_changes(judge)? } }
+        let r: Option<str> = try { provide { sql.sqlite.Open(DATABASE, .{}) } { std.json.encode(showcase.offline_changes(judge)?) } }
         std.sys.VolumeSwap.swap(mut s.volume)
         r
     }
@@ -181,7 +181,7 @@ pub fn rb_changes(handle: u64, now_ns: u64) -> u32 {
 pub fn rb_apply(handle: u64, now_ns: u64, changes: [u8]) -> u32 {
     let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
     let judge = s.judge
-    let parsed: Option<std.json.Value> = try std.json.Value.parse_bytes(changes)
+    let parsed: Option<showcase.OfflineChanges> = try std.json.decode_bytes<showcase.OfflineChanges>(changes)
     let ok: bool = provide { HostClock(now_ns), std.sys.MemFs(), std.sys.Stdio.Null } {
         std.sys.VolumeSwap.swap(mut s.volume)
         let r: bool = match parsed {

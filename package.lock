@@ -13,7 +13,7 @@ Lock {
       name: "html"
       url: "https://github.com/rubys/blood-red.git"
       version: "0.1.0"
-      commit: "6a3cf688183e2269fafa926dbd1d643004772cc3"
+      commit: "311e5d293434795fed197ab77219fd6d67ef9d3d"
       hash: "blake3:e9b78fb614f9a9dadc4f1b19da82d41e9677eae352e73a72125c7611974334fe"
       path: "html"
       deps: ["http"]
@@ -34,8 +34,8 @@ Lock {
       name: "red"
       url: "https://github.com/rubys/blood-red.git"
       version: "0.1.0"
-      commit: "6a3cf688183e2269fafa926dbd1d643004772cc3"
-      hash: "blake3:b9174e3c7d191892485cba7c3448a7621a1aff893bea250b045a516fc8a6bdc2"
+      commit: "311e5d293434795fed197ab77219fd6d67ef9d3d"
+      hash: "blake3:bd16cbcb3bbe93b592c63bfab27cc029c3f4efb1c98dcfce5182f55e48fd767a"
       path: "red"
       deps: ["html", "http", "sql"]
       caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
