@@ -94,7 +94,10 @@ broadcast. Inside a transaction, Blood Red's `red.Cable.Held` keeps the broadcas
 commits and drops them on a rollback, as Rails does by queueing them. Traits can't declare
 `needs`, and a block can't take services from where it's called
 ([blood#2557](https://github.com/anomalyco/blood/issues/2557)), so the callbacks are named
-functions that the write functions call. `bin/compare-writes` and `bin/compare-offline` check
+functions that the write functions call. A test (`only score.blood writes the scores table`)
+fails if any other source file inserts, updates or deletes scores: SQL is text, so the compiler
+can't see which table a statement writes, and a service only score.blood could provide wouldn't
+stop a raw `sql.exec`. `bin/compare-writes` and `bin/compare-offline` check
 each request's broadcasts (stream, action and target, in order) against what Rails asked
 turbo_cable to send. Only the native run checks them: through the WebAssembly, the broadcasts go
 out when the changes are uploaded.
@@ -185,8 +188,9 @@ sent twice. This branch keeps the app and the worker and changes what moves betw
 - **Up: the changes, not the requests.** On reconnecting, the worker posts its changes to
   `POST /offline/{judge}/changes`. A score that came from the server is named by its id; a new one
   by judge, heat, slot and student, matching the first such score as Rails does (16 of 757
-  databases have duplicates). Values are set, not toggled, so posting the same changes twice is
-  harmless. Scores the judge didn't touch are left alone, so staff corrections and judge
+  databases have duplicates). Cleared scores are deleted first, so a score the judge cleared and
+  then gave again isn't matched to the cleared one and lost with it. Values are set, not toggled,
+  so posting the same changes twice is harmless. Scores the judge didn't touch are left alone, so staff corrections and judge
   assignments made on the server survive. Each change carries the `updated_at` the judge started
   from, and the server reports the scores someone else changed in the meantime to something other
   than the judge's values. Then the worker downloads fresh JSON and applies whatever the judge
@@ -224,18 +228,27 @@ DATABASE=~/git/showcase/db/2025-boston-april.sqlite3 bin/showcase   # then open 
 
 **Status.** Working, and matching Rails. `worker/bin/showcase-wasm` answers from the WebAssembly
 build, loaded from the native server's JSON, and posts the changes back after each request, so
-every comparison against Rails also exercises the download, the changes and the upload. On the
-103 events dated from October 2026 on:
+every comparison against Rails also exercises the download, the changes and the upload. Over the
+547 active events (the showcases in showcase's `db/index.sqlite3`; the other database files are
+copies and leftovers):
 
 | Comparison, through the WebAssembly | Databases matched | Compared |
 |---|---|---|
-| `compare-pages` | 103 of 103 | 5,081 responses |
-| `compare-json` | 103 of 103 | 705 responses |
-| `compare-writes` | 62 of 62 | 1,546 requests |
-| `compare-finals` | 3 of 3 | 348 pages, 1,472 scores written or removed |
+| `compare-pages` | 547 of 547 | 35,716 responses |
+| `compare-json` | 547 of 547 | 4,404 responses |
+| `compare-writes` | 62 of 62 (events from October 2026 on) | 1,546 requests |
+| `compare-finals` | 17 of 17 (every database file) | 2,354 pages, 10,648 scores written or removed |
 
-`bin/compare-offline`, native against Rails, over every event database: 465 of 465 matched, with
-465 downloads and 9,300 uploads compared; Rails refuses 8 more as an old schema. A headless Chrome
+`bin/compare-offline`, native against Rails, over the active events with a judge to upload as: 429 of 429 matched, with 429 downloads and
+8,580 uploads compared.
+
+`src/offline_tests.blood` checks what no comparison can, on generated scores: a judge's copy holds
+what was sent and nothing withheld; with nobody else writing, an upload leaves the server holding
+exactly the judge's work; applying an upload twice is applying it once; and whatever others change
+meanwhile, the judge's scores land and a fresh copy has nothing to send. Blood's own property tests
+run on its VM, which can't reach SQLite, so these loop over seeds with `std.tape.fresh`. Seed 7
+found the lost score above, in showcase as well, which the comparisons had matched: the scripted
+uploads never cleared a score and gave it again. A headless Chrome
 test installs the worker, scores with the server stopped, stops the service worker, finds the
 scores still there after a reload, and sees them on the server once it's back.
 

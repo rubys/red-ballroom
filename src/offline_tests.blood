@@ -1,0 +1,366 @@
+/// Properties of the offline sync, on generated scores. Showcase is no reference for these: the
+/// comparisons run scripted uploads against real events, and these try what a script doesn't, such
+/// as an upload sent twice, scores changed on the server while a judge was offline, or a judge who
+/// clears a score and then scores the heat again.
+///
+/// Each test builds a small event (`fixture`), gives it scores, downloads a judge's copy into a
+/// second in-memory database, makes the judge's changes there, and uploads them. `CASES` says
+/// how many seeds each runs; 3,000 take about a minute and a half.
+namespace showcase
+
+priv const JUDGE: i64 = 1
+priv const OTHER_JUDGE: i64 = 2
+priv const DB: str = "test"
+
+// ---- The event ------------------------------------------------------------------------------
+
+/// Two judges and two students, with columns the judges' download leaves out (`role`,
+/// `invoice_to_id`) and a table it leaves out (`payments`).
+priv fn fixture() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(r#"
+CREATE TABLE "people" ("id" integer PRIMARY KEY AUTOINCREMENT NOT NULL, "name" varchar, "type" varchar, "role" varchar, "invoice_to_id" integer, "created_at" datetime(6) NOT NULL, "updated_at" datetime(6) NOT NULL);
+CREATE TABLE "judges" ("id" integer PRIMARY KEY AUTOINCREMENT NOT NULL, "person_id" integer NOT NULL, "sort" varchar, "created_at" datetime(6) NOT NULL, "updated_at" datetime(6) NOT NULL, "show_assignments" varchar DEFAULT 'first' NOT NULL, "present" boolean DEFAULT 1 NOT NULL, "ballroom" varchar DEFAULT 'Both' NOT NULL, "review_solos" varchar DEFAULT 'All', CONSTRAINT "fk_judges_person" FOREIGN KEY ("person_id") REFERENCES "people" ("id"));
+CREATE INDEX "index_judges_on_person_id" ON "judges" ("person_id");
+CREATE TABLE "scores" ("id" integer PRIMARY KEY AUTOINCREMENT NOT NULL, "judge_id" integer NOT NULL, "heat_id" integer, "value" varchar, "created_at" datetime(6) NOT NULL, "updated_at" datetime(6) NOT NULL, "slot" integer, "comments" varchar, "good" varchar, "bad" varchar, "person_id" integer, CONSTRAINT "fk_scores_judge" FOREIGN KEY ("judge_id") REFERENCES "people" ("id"));
+CREATE INDEX "index_scores_on_judge_id" ON "scores" ("judge_id");
+CREATE TABLE "payments" ("id" integer PRIMARY KEY AUTOINCREMENT NOT NULL, "person_id" integer NOT NULL, "amount" decimal, "created_at" datetime(6) NOT NULL, "updated_at" datetime(6) NOT NULL);
+INSERT INTO people (id, name, type, role, invoice_to_id, created_at, updated_at) VALUES
+  (1, 'Judge One', 'Judge', 'Judge', NULL, '2026-01-01 00:00:00', '2026-01-01 00:00:00'),
+  (2, 'Judge Two', 'Judge', 'Judge', NULL, '2026-01-01 00:00:00', '2026-01-01 00:00:00'),
+  (3, 'Student A', 'Student', 'Follower', 4, '2026-01-01 00:00:00', '2026-01-01 00:00:00'),
+  (4, 'Student B', 'Student', 'Leader', NULL, '2026-01-01 00:00:00', '2026-01-01 00:00:00');
+INSERT INTO judges (person_id, sort, created_at, updated_at) VALUES
+  (1, NULL, '2026-01-01 00:00:00', '2026-01-01 00:00:00'),
+  (2, 'level', '2026-01-01 00:00:00', '2026-01-01 00:00:00');
+INSERT INTO payments (person_id, amount, created_at, updated_at) VALUES (3, 100, '2026-01-01 00:00:00', '2026-01-01 00:00:00');
+"#)?
+}
+
+// ---- Generated scores ---------------------------------------------------------------------
+
+/// Few heats, slots and students, so that scores often meet: the same key twice, a score cleared
+/// and given again.
+priv fn draw_key(mut t: std.Tape) -> ScoreKey {
+    let heat = t.int_span(1, 3)
+    let slot: Option<i64> = if t.pick(2) == 0 { .None } else { .Some(1) }
+    let person: Option<i64> = match t.pick(3) { 0 => .None, 1 => .Some(3), _ => .Some(4) }
+    ScoreKey { heat_id: .Some(heat), slot, person_id: person }
+}
+
+priv fn draw_values(mut t: std.Tape) -> ScoreValues {
+    let value: Option<str> = match t.pick(4) { 0 => .None, 1 => .Some("1"), 2 => .Some("2"), _ => .Some("GH") }
+    let comments: Option<str> = if t.pick(4) == 0 { .Some("nice frame") } else { .None }
+    ScoreValues { value, good: .None, bad: .None, comments }
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct Mark { id: i64, updated_at: str, value: Option<str>, good: Option<str>, bad: Option<str>, comments: Option<str> }
+
+priv fn mark_values(m: Mark) -> ScoreValues {
+    ScoreValues { value: m.value.clone(), good: m.good.clone(), bad: m.bad.clone(), comments: m.comments.clone() }
+}
+
+/// The judge's score for a key, as the scoring pages find it: the first by id.
+priv fn by_key(judge: i64, key: ScoreKey) -> Option<Mark> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<Mark>("SELECT id, updated_at, value, good, bad, comments FROM scores WHERE judge_id = ? AND heat_id IS ? AND slot IS ? AND person_id IS ? ORDER BY id LIMIT 1",
+        [sql.int(judge), key.heat_id.to_val()?, key.slot.to_val()?, key.person_id.to_val()?])?
+}
+
+priv fn nth_score(n: u64) -> Option<Mark> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<Mark>("SELECT id, updated_at, value, good, bad, comments FROM scores ORDER BY id LIMIT 1 OFFSET ?", [sql.int(n.to_i64())])?
+}
+
+/// A score given: the one there changed, or a new one.
+priv fn give(judge: i64, key: ScoreKey, v: ScoreValues) needs { red.Cable, sql.Db, std.sys.Clock } fails { sql.Error } {
+    match by_key(judge, key)? {
+        .Some(m) => { let _ = save_score(DB, m.id, .None, mark_values(m), v, m.updated_at)? },
+        .None => { let _ = create_score(DB, .None, judge, key, v, red.db_now())? },
+    }
+}
+
+/// The scores there before the judge goes offline, for either judge.
+priv fn seed_scores(mut t: std.Tape) needs { red.Cable, sql.Db, std.sys.Clock } fails { sql.Error } {
+    let n = t.pick(10)
+    for _ in 0u64..n {
+        let judge = if t.pick(2) == 0 { JUDGE } else { OTHER_JUDGE }
+        let key = draw_key(mut t)
+        let _ = create_score(DB, .None, judge, key, draw_values(mut t), red.db_now())?
+    }
+}
+
+/// What the judge does offline: give scores, clear them, change the heat list's sort.
+priv fn judge_edits(mut t: std.Tape) needs { red.Cable, sql.Db, std.sys.Clock } fails { sql.Error } {
+    let n = t.pick(8)
+    for _ in 0u64..n {
+        let key = draw_key(mut t)
+        match t.pick(3) {
+            0 => match by_key(JUDGE, key)? {
+                .Some(m) => destroy_score(DB, m.id, mark_values(m))?,
+                .None => (),
+            },
+            1 => {
+                let sort = if t.pick(2) == 0 { "back" } else { "level" }
+                let _ = sql.exec("UPDATE judges SET sort = ? WHERE person_id = ?", [sql.text(sort), sql.int(JUDGE)])?
+            },
+            _ => give(JUDGE, key, draw_values(mut t))?,
+        }
+    }
+}
+
+/// What happens on the server meanwhile: someone changes, deletes or adds a score.
+priv fn others_edits(mut t: std.Tape) needs { red.Cable, sql.Db, std.sys.Clock } fails { sql.Error } {
+    let n = t.pick(4)
+    for _ in 0u64..n {
+        let count = sql.scalar<i64>("SELECT count(*) FROM scores", [])?.to_u64()
+        match t.pick(3) {
+            0 => if count > 0u64 {
+                let m = nth_score(t.pick(count))? ?? continue
+                let _ = save_score(DB, m.id, .None, mark_values(m), draw_values(mut t), m.updated_at)?
+            },
+            1 => if count > 0u64 {
+                let m = nth_score(t.pick(count))? ?? continue
+                destroy_score(DB, m.id, mark_values(m))?
+            },
+            _ => { let _ = create_score(DB, .None, JUDGE, draw_key(mut t), draw_values(mut t), red.db_now())? },
+        }
+    }
+}
+
+// ---- Download, upload, and reading the state ----------------------------------------------
+
+priv fn download() -> std.json.Value needs { sql.Db } fails { sql.Error } {
+    let res = offline_data()?
+    let text = match res.body { .Text(t) => t.clone(), .Bytes(b) => std.text.from_utf8(b) ?? "", _ => "" }
+    std.json.decode<std.json.Value>(text) ?? std.json.Value.Null
+}
+
+priv fn load(data: std.json.Value) needs { sql.Db } fails { sql.Error } {
+    let step = ""
+    load_offline_data(data, JUDGE, mut step)?
+}
+
+/// Changes as the server gets them: written by the browser, sent as JSON, checked, decoded.
+priv fn received(text: str) -> Option<OfflineChanges> {
+    let body: std.json.Value = std.json.decode<std.json.Value>(text) ?? return .None
+    if offline_changes_problem(body) != "" { return .None }
+    let c: OfflineChanges = std.json.decode<OfflineChanges>(text) ?? return .None
+    .Some(c)
+}
+
+priv fn nothing_to_send(c: OfflineChanges) -> bool {
+    (c.scores.clone() ?? []).is_empty() && (c.cleared.clone() ?? []).is_empty() && c.settings is .None
+}
+
+/// Each row of a query, as text.
+priv fn dump(query: str) -> str needs { sql.Db } fails { sql.Error } {
+    let rows = match sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Query, query, [], 0u64)? {
+        .Rows { rows } => move rows,
+        .Exec { .. } => fail sql.Error.Internal,
+    }
+    let out = ""
+    for r in rows.items {
+        let cells: Vec<str> = []
+        for v in r.vals { cells.push(cell(v)) }
+        out = "$out${std.text.join(cells, "|")}\n"
+    }
+    out
+}
+
+priv fn cell(v: sql.Val) -> str {
+    match v {
+        .Null => "NULL",
+        .Bool(b) => if b { "1" } else { "0" },
+        .Int(n) => "$n",
+        .Real(x) => "$x",
+        .Text(s) => "'$s'",
+        .Bytes(b) => "<${b.len()} bytes>",
+        _ => "?",
+    }
+}
+
+/// The columns the download sends of the fixture's tables, and their counters.
+priv fn as_sent() -> str needs { sql.Db } fails { sql.Error } {
+    let people = dump("SELECT id, name, type, created_at, updated_at FROM people ORDER BY id")?
+    let judges = dump("SELECT id, person_id, sort, show_assignments, present, ballroom, review_solos, created_at, updated_at FROM judges ORDER BY id")?
+    let scores = dump("SELECT id, judge_id, heat_id, slot, person_id, value, good, bad, comments, created_at, updated_at FROM scores ORDER BY id")?
+    let seq = dump("SELECT name, seq FROM sqlite_sequence WHERE name IN ('people', 'judges', 'scores') ORDER BY name")?
+    "$people--\n$judges--\n$scores--\n$seq"
+}
+
+/// Everything the server keeps about scores and judges.
+priv fn server_state() -> str needs { sql.Db } fails { sql.Error } {
+    let scores = dump("SELECT id, judge_id, heat_id, slot, person_id, value, good, bad, comments, updated_at FROM scores ORDER BY id")?
+    let judges = dump("SELECT id, person_id, sort, show_assignments, updated_at FROM judges ORDER BY id")?
+    "$scores--\n$judges"
+}
+
+/// The judge's work: their scores, by id, and their settings.
+priv fn judges_work() -> str needs { sql.Db } fails { sql.Error } {
+    let scores = dump("SELECT id, heat_id, slot, person_id, value, good, bad, comments FROM scores WHERE judge_id = 1 ORDER BY id")?
+    let judge = dump("SELECT sort, show_assignments FROM judges WHERE person_id = 1")?
+    "$scores--\n$judge"
+}
+
+/// Whether the server holds what the judge sent: each score given, with the judge's values, and
+/// none of the ones cleared, unless given again.
+priv fn holds(c: OfflineChanges) -> bool needs { sql.Db } fails { sql.Error } {
+    for s in c.scores.clone() ?? [] {
+        let key = ScoreKey { heat_id: s.heat_id, slot: s.slot, person_id: s.person_id }
+        let given = ScoreValues { value: s.value.clone(), good: s.good.clone(), bad: s.bad.clone(), comments: s.comments.clone() }
+        let found = sql.scalar<i64>("SELECT count(*) FROM scores WHERE judge_id = ? AND heat_id IS ? AND slot IS ? AND person_id IS ? AND value IS ? AND good IS ? AND bad IS ? AND comments IS ?",
+            [sql.int(JUDGE), key.heat_id.to_val()?, key.slot.to_val()?, key.person_id.to_val()?, given.value.to_val()?, given.good.to_val()?, given.bad.to_val()?, given.comments.to_val()?])?
+        if found == 0 { return false }
+    }
+    true
+}
+
+// ---- The properties -------------------------------------------------------------------------
+//
+// Blood's property tests (a `test` taking `mut random: std.Tape`) run on its VM, and SQLite needs
+// native execution, so these loop over seeds themselves: each case draws from `std.tape.fresh`,
+// and a failure names its seed. There's no shrinking.
+
+priv const CASES: u64 = 300
+
+/// What a case found wrong, or `""`.
+priv fn copy_case(mut random: std.Tape) -> str needs { red.Cable, sql.Db, std.sys.Clock } fails { sql.Error } {
+    fixture()?
+    seed_scores(mut random)?
+    let sent_here = as_sent()?
+    let data = download()?
+    provide { sql.sqlite.Memory } {
+        load(data)?
+        if as_sent()? != sent_here { return "the copy differs from what was sent" }
+        if sql.scalar<i64>("SELECT count(*) FROM people WHERE role IS NOT NULL OR invoice_to_id IS NOT NULL", [])? != 0 { return "withheld columns arrived" }
+        if sql.scalar<i64>("SELECT count(*) FROM sqlite_master WHERE name = 'payments'", [])? != 0 { return "a withheld table arrived" }
+        if !nothing_to_send(offline_changes(JUDGE)?) { return "an untouched copy has changes to send" }
+        ""
+    }
+}
+
+/// Seed 7 of this found that a score the judge cleared and then gave again was lost, when the
+/// server applied clears after new scores.
+priv fn quiet_case(mut random: std.Tape) -> str needs { red.Cable, sql.Db, std.sys.Clock } fails { sql.Error } {
+    fixture()?
+    seed_scores(mut random)?
+    let data = download()?
+    let browser = provide { sql.sqlite.Memory } {
+        load(data)?
+        judge_edits(mut random)?
+        (std.json.encode(offline_changes(JUDGE)?), judges_work()?)
+    }
+    let changes = received(browser.0) ?? return "the server refused the upload: ${browser.0}"
+    let _ = apply_offline_changes(DB, JUDGE, changes, red.db_now())?
+    let here = judges_work()?
+    if here != browser.1 { return "sent ${browser.0}\nbrowser:\n${browser.1}\nserver:\n$here" }
+    ""
+}
+
+priv fn twice_case(mut random: std.Tape) -> str needs { red.Cable, sql.Db, std.sys.Clock } fails { sql.Error } {
+    fixture()?
+    seed_scores(mut random)?
+    let data = download()?
+    let sent = provide { sql.sqlite.Memory } {
+        load(data)?
+        judge_edits(mut random)?
+        std.json.encode(offline_changes(JUDGE)?)
+    }
+    others_edits(mut random)?
+    let changes = received(sent) ?? return "the server refused the upload: $sent"
+    let _ = apply_offline_changes(DB, JUDGE, changes, red.db_now())?
+    let once = server_state()?
+    let again = apply_offline_changes(DB, JUDGE, changes, red.db_now())?
+    let twice = server_state()?
+    if twice != once { return "sent $sent\nonce:\n$once\ntwice:\n$twice" }
+    if again.count != 0 { return "sent $sent\nthe second upload changed ${again.count}" }
+    ""
+}
+
+priv fn lands_case(mut random: std.Tape) -> str needs { red.Cable, sql.Db, std.sys.Clock } fails { sql.Error } {
+    fixture()?
+    seed_scores(mut random)?
+    let data = download()?
+    let sent = provide { sql.sqlite.Memory } {
+        load(data)?
+        judge_edits(mut random)?
+        std.json.encode(offline_changes(JUDGE)?)
+    }
+    others_edits(mut random)?
+    let changes = received(sent) ?? return "the server refused the upload: $sent"
+    let _ = apply_offline_changes(DB, JUDGE, changes, red.db_now())?
+    if !holds(changes)? { return "sent $sent\nserver:\n${server_state()?}" }
+    let fresh = download()?
+    provide { sql.sqlite.Memory } {
+        load(fresh)?
+        let left = offline_changes(JUDGE)?
+        if !nothing_to_send(left) { return "a fresh copy has changes to send: ${std.json.encode(left)}" }
+        ""
+    }
+}
+
+test "offline sync: a judge's copy holds the columns sent, and nothing withheld" {
+    for seed in 0u64..CASES {
+        let random = std.tape.fresh(seed)
+        let found = provide { std.sys.Clock.Test, red.Cable.Log, sql.sqlite.Memory } {
+            std.sys.Clock.Test.set_step(std.time.millis(1))
+            copy_case(mut random)?
+        }
+        assert "seed $seed: $found" == "seed $seed: "
+    }
+}
+
+test "offline sync: with nobody else writing, an upload leaves the server holding the judge's work" {
+    for seed in 0u64..CASES {
+        let random = std.tape.fresh(seed)
+        let found = provide { std.sys.Clock.Test, red.Cable.Log, sql.sqlite.Memory } {
+            std.sys.Clock.Test.set_step(std.time.millis(1))
+            quiet_case(mut random)?
+        }
+        assert "seed $seed: $found" == "seed $seed: "
+    }
+}
+
+test "offline sync: applying an upload twice is applying it once" {
+    for seed in 0u64..CASES {
+        let random = std.tape.fresh(seed)
+        let found = provide { std.sys.Clock.Test, red.Cable.Log, sql.sqlite.Memory } {
+            std.sys.Clock.Test.set_step(std.time.millis(1))
+            twice_case(mut random)?
+        }
+        assert "seed $seed: $found" == "seed $seed: "
+    }
+}
+
+test "offline sync: whatever else changed, the judge's scores land, and a fresh copy has nothing to send" {
+    for seed in 0u64..CASES {
+        let random = std.tape.fresh(seed)
+        let found = provide { std.sys.Clock.Test, red.Cable.Log, sql.sqlite.Memory } {
+            std.sys.Clock.Test.set_step(std.time.millis(1))
+            lands_case(mut random)?
+        }
+        assert "seed $seed: $found" == "seed $seed: "
+    }
+}
+
+// ---- Only score.blood writes scores ---------------------------------------------------------
+
+/// Every write to `scores` goes through `score.blood`, so through the model's callbacks, which
+/// tell the live-scores pages. SQL is text, so the compiler can't see which table a statement
+/// writes; this reads the source instead. Tests may write scores however they like.
+test "only score.blood writes the scores table" {
+    provide { std.sys.Host } {
+        let writes = ["insert into scores", "insert into \"scores\"", "update scores", "update \"scores\"",
+            "delete from scores", "delete from \"scores\"", "replace into scores", "insert or replace into scores"]
+        let files: Vec<str> = []
+        for e in std.sys.Fs.list("src")? { files.push("src/${e.name}") }
+        files.push("worker/worker.blood")
+        let found: Vec<str> = []
+        for f in files {
+            if !f.ends_with(".blood") || f.ends_with("_tests.blood") || f == "src/score.blood" { continue }
+            let text = std.text.lower(std.sys.Fs.read_text(f)?)
+            for w in writes { if text.contains(w) { found.push("$f: $w") } }
+        }
+        assert std.text.join(found, "; ") == ""
+        assert std.text.lower(std.sys.Fs.read_text("src/score.blood")?).contains("update scores")
+    }
+}

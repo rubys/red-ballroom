@@ -514,13 +514,13 @@ priv struct Uploaded { changed: i64, conflicts: Vec<Conflict> }
 @derive(std.Json)
 priv struct Refused { error: str }
 
-/// Applies changes `offline_changes` wrote, for `judge`, at `now`: a known score by its id, a new
-/// one by judge, heat, slot and student (the first such, as Rails finds it), a cleared one deleted.
-/// Values are set, never toggled, so applying the same changes twice is harmless; scores not named
-/// are left alone. Returns how many scores changed and, as JSON, the ones someone else had changed
-/// since the judge's copy was made: a score changed to something other than the judge's values, a
-/// cleared one changed at all, or one deleted. `changes` is taken as `offline_changes_problem`
-/// found it.
+/// Applies changes `offline_changes` wrote, for `judge`, at `now`: cleared scores deleted first,
+/// then a known score by its id, a new one by judge, heat, slot and student (the first such, as
+/// Rails finds it). Values are set, never toggled, so applying the same changes twice is harmless;
+/// scores not named are left alone. Returns how many scores changed and, as JSON, the ones
+/// someone else had changed since the judge's copy was made: a score changed to something other
+/// than the judge's values, a cleared one changed at all, or one deleted. `changes` is taken as
+/// `offline_changes_problem` found it.
 pub fn apply_offline_changes(db: str, judge: i64, changes: OfflineChanges, now: str) -> Applied needs { red.Cable, sql.Db, std.sys.Clock } fails { sql.Error } {
     provide { red.Cable.Held } {
         sql.tx_write(|mut tx: sql.Tx| -> Applied {
@@ -535,6 +535,19 @@ priv fn apply_in(db: str, judge: i64, changes: OfflineChanges, now: str) -> Appl
     let conflicts: Vec<Conflict> = []
     let count = 0i64
     let fields = "SELECT id, judge_id, updated_at, heat_id, slot, person_id, value, good, bad, comments FROM scores"
+    // Cleared scores go first: a judge who clears a score and gives the heat a new one sends
+    // both, and the new one, looked up by its key, would otherwise land on the one cleared.
+    for c in changes.cleared.clone() ?? [] {
+        let sid = c.id
+        let found = sql.query_opt<Held>("$fields WHERE id = ? AND judge_id = ?", [sql.int(sid), sql.int(judge)])?
+        let .Some(h) = found else { continue }
+        let base = c.base_updated_at.clone()
+        if base.is_some() && base != .Some(h.updated_at.clone()) {
+            conflicts.push(Conflict { id: sid, reason: "changed" })
+        }
+        destroy_score(db, sid, ScoreValues { value: h.value.clone(), good: h.good.clone(), bad: h.bad.clone(), comments: h.comments.clone() })?
+        count = count + 1
+    }
     for c in changes.scores.clone() ?? [] {
         let base = c.base_updated_at.clone()
         let heat = c.heat_id
@@ -590,17 +603,6 @@ priv fn apply_in(db: str, judge: i64, changes: OfflineChanges, now: str) -> Appl
                 count = count + 1
             },
         }
-    }
-    for c in changes.cleared.clone() ?? [] {
-        let sid = c.id
-        let found = sql.query_opt<Held>("$fields WHERE id = ? AND judge_id = ?", [sql.int(sid), sql.int(judge)])?
-        let .Some(h) = found else { continue }
-        let base = c.base_updated_at.clone()
-        if base.is_some() && base != .Some(h.updated_at.clone()) {
-            conflicts.push(Conflict { id: sid, reason: "changed" })
-        }
-        destroy_score(db, sid, ScoreValues { value: h.value.clone(), good: h.good.clone(), bad: h.bad.clone(), comments: h.comments.clone() })?
-        count = count + 1
     }
     match changes.settings.clone() {
         .Some(st) => {
