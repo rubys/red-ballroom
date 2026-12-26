@@ -172,10 +172,11 @@ sent twice. This branch keeps the app and the worker and changes what moves betw
 
 - **Down: the tables judging needs, as JSON.** `GET /offline/{judge}/data` returns the schema and
   the rows of those tables, ids included, and nothing else: no payments, packages, questions or
-  answers. Within those tables, contact details, prices, packages, invoices and seating stay on
-  the server too (any column named `email`, `payment_due` or `table_id`, or with `cost`,
-  `package` or `invoice` in its name); the judges' pages read none of them. The worker opens an empty `sql.sqlite.Memory` database, runs the schema, and inserts the
-  rows. Nothing in it needs more than the Blood release.
+  answers. Within those tables only the columns the judges' pages read are sent, by a list of
+  them (`offline_columns`; showcase's `OfflineController::COLUMNS` is the same list). Contact
+  details, prices, packages, invoices and seating stay on the server, and so does any column added
+  later until it's listed. The worker opens an empty `sql.sqlite.Memory` database, runs the
+  schema, and inserts the rows. Nothing in it needs more than the Blood release.
 - **Local state: the server's JSON plus the judge's changes.** IndexedDB keeps the JSON as it came
   and, after any request that changed something, the judge's changes: every score of theirs that
   differs from the JSON, as its final values, and every one they cleared. A cold start (the browser
